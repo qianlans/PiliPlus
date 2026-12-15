@@ -7,6 +7,7 @@ import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
+import 'package:PiliPlus/plugin/pl_player/btr_session.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:dio/dio.dart';
@@ -151,6 +152,7 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
   Future<void> _testAllCdnServices(BaseItem videoItem) async {
     for (final item in CDNService.values) {
       if (!mounted) break;
+      if (item == CDNService.adaptive) continue;
       await _testSingleCdn(item, videoItem);
     }
   }
@@ -244,11 +246,16 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
   @override
   Widget build(BuildContext context) {
     return SelectDialog<CDNService>(
-      title: 'CDN 设置',
+      title: VideoUtils.cdnService == CDNService.adaptive
+          ? 'CDN 设置\n${BtrSession.summary}'
+          : 'CDN 设置',
       values: CDNService.values.map((i) => (i, i.desc)).toList(),
       value: VideoUtils.cdnService,
       subtitleBuilder: _cdnSpeedTest
           ? (context, index, type) {
+              if (index == CDNService.adaptive.index) {
+                return const Text('使用播放数据测速');
+              }
               final item = _cdnResList[index];
               return ValueListenableBuilder(
                 valueListenable: item,

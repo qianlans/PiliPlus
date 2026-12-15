@@ -280,7 +280,9 @@ abstract final class Pref {
     if (_setting.get(SettingBoxKey.CDNService) case final String cdnName) {
       return CDNService.values.byName(cdnName);
     }
-    return CDNService.backupUrl;
+    return const bool.fromEnvironment('BTR_DEFAULT')
+        ? CDNService.adaptive
+        : CDNService.backupUrl;
   }
 
   static String get banWordForRecommend =>

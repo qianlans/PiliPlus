@@ -30,6 +30,10 @@ abstract final class VideoUtils {
   }) {
     defaultCDNService ??= cdnService;
 
+    // Use the previous safe direct path outside DASH playback.
+    if (defaultCDNService == CDNService.adaptive) {
+      defaultCDNService = CDNService.akamai;
+    }
     if (defaultCDNService == CDNService.baseUrl) {
       return urls.first;
     }

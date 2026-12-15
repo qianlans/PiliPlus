@@ -19,6 +19,7 @@ import 'package:PiliPlus/models_new/video/video_shot/data.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
 import 'package:PiliPlus/plugin/pl_player/akamai.dart';
+import 'package:PiliPlus/plugin/pl_player/btr_session.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/double_tap_type.dart';
@@ -51,6 +52,7 @@ import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/utils.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:archive/archive.dart' show getCrc32;
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:easy_debounce/easy_throttle.dart';
@@ -155,6 +157,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final tryLook = !Accounts.get(AccountType.video).isLogin && Pref.p1080;
 
   late DataSource dataSource;
+  BtrSession? _btr;
 
   Timer? _timer;
 
@@ -929,22 +932,72 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       'video-rotate': ?rotate?.toString(),
     };
 
+    _btr?.close();
+    _btr = null;
     String video = dataSource.videoSource;
+    String? selectedAudio = dataSource.audioSource;
+    if (!isLive &&
+        dataSource is NetworkSource &&
+        dataSource.videoOrigins.isNotEmpty) {
+      final videos = signedMirrors(dataSource.videoOrigins);
+      final audios = signedMirrors(dataSource.audioOrigins);
+      if (videos.isNotEmpty || audios.isNotEmpty) {
+        try {
+          final links = await Connectivity().checkConnectivity();
+          final session = await BtrSession.start(
+            network: links.contains(ConnectivityResult.wifi)
+                ? 'wifi'
+                : 'mobile',
+            speed: () => playbackSpeed,
+            userAgent: BrowserUa.pc,
+            log: (event) {
+              if (const bool.fromEnvironment('BTR_DIAG_LOG')) print(event);
+            },
+          );
+          if (_playerCount == 0 || this.dataSource != dataSource) {
+            session.close();
+            return;
+          }
+          _btr = session;
+          if (videos.isNotEmpty) {
+            video = session.register(
+              videos,
+              bitrate: dataSource.bitrate,
+              audio: false,
+            );
+          }
+          if (audios.isNotEmpty && selectedAudio?.isNotEmpty == true) {
+            selectedAudio = session.register(audios, bitrate: 0, audio: true);
+          }
+        } catch (_) {
+          _btr?.close();
+          _btr = null;
+          video = dataSource.videoSource;
+          selectedAudio = dataSource.audioSource;
+        }
+      }
+    }
+
     // Keep the signed URLs intact. Open-ended ranges can return HTTP 403.
     if (!isLive &&
         dataSource is NetworkSource &&
-        useBoundedRanges(
-          dataSource.videoSource,
-          dataSource.audioSource,
-          audioOnly: onlyPlayAudio.value,
-        )) {
+        (_btr != null ||
+            useBoundedRanges(
+              dataSource.videoSource,
+              dataSource.audioSource,
+              audioOnly: onlyPlayAudio.value,
+            ))) {
       final existingLavf = extras['stream-lavf-o'];
       extras['stream-lavf-o'] =
           (existingLavf == null || existingLavf.isEmpty)
               ? 'request_size=4194304'
               : '$existingLavf,request_size=4194304';
+      if (_btr == null && const bool.fromEnvironment('BTR_DIAG_LOG')) {
+        print('PiliPlus Akamai VOD request_size=4194304');
+      }
     }
-    if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
+
+    if (selectedAudio case final audio? when (audio.isNotEmpty)) {
       if (onlyPlayAudio.value) {
         video = audio;
       } else {
@@ -1667,6 +1720,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _playerCount = 0;
+    _btr?.close();
+    _btr = null;
     if (removeSafeArea) {
       showSystemBar();
     }

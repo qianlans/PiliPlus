@@ -23,6 +23,7 @@ import 'package:PiliPlus/models/common/sponsor_block/post_segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/video/base_quality.dart';
+import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/source_type.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
@@ -136,6 +137,7 @@ class VideoDetailController extends GetxController
   double get uiScale => plPlayerController.uiScale;
 
   late VideoItem firstVideo;
+  AudioItem? _dashAudio;
   String? videoUrl;
   String? audioUrl;
   Duration? defaultST;
@@ -735,6 +737,7 @@ class VideoDetailController extends GetxController
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
+      _dashAudio = firstAudio;
       audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
     }
 
@@ -761,6 +764,11 @@ class VideoDetailController extends GetxController
     Duration? seek = defaultST ?? playedTime;
     if (seek == .zero) seek = null;
     seek ??= getFirstSegment();
+    final adaptive =
+        !isFileSource &&
+        VideoUtils.cdnService == CDNService.adaptive &&
+        data.dash != null &&
+        firstVideo.playUrls.contains(videoUrl);
     await plPlayerController.setDataSource(
       isFileSource
           ? FileSource(
@@ -771,6 +779,14 @@ class VideoDetailController extends GetxController
             )
           : NetworkSource(
               videoSource: videoUrl!,
+              videoOrigins: adaptive ? firstVideo.playUrls.toList() : const [],
+              audioOrigins:
+                  adaptive &&
+                      !VideoUtils.disableAudioCDN &&
+                      (_dashAudio?.playUrls.contains(audioUrl) ?? false)
+                  ? _dashAudio!.playUrls.toList()
+                  : const [],
+              bitrate: adaptive ? firstVideo.bandWidth ?? 0 : 0,
               audioSource: audioUrl,
             ),
       seekTo: seek,
@@ -1007,6 +1023,7 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
+        _dashAudio = firstAudio;
         audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {

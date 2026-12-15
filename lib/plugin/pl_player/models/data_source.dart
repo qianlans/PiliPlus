@@ -12,7 +12,13 @@ sealed class DataSource {
 }
 
 class NetworkSource extends DataSource {
+  final List<String> videoOrigins;
+  final List<String> audioOrigins;
+  final int bitrate;
   NetworkSource({
+    this.videoOrigins = const [],
+    this.audioOrigins = const [],
+    this.bitrate = 0,
     required super.videoSource,
     required super.audioSource,
   });

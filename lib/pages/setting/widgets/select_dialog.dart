@@ -7,6 +7,7 @@ import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
+import 'package:PiliPlus/plugin/pl_player/akamai.dart';
 import 'package:PiliPlus/plugin/pl_player/btr_session.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
@@ -177,6 +178,7 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
 
     final cancelToken = _tokens[index];
     final start = DateTime.now().microsecondsSinceEpoch;
+    final akamaiHeaders = akamaiSpeedTestHeaders(url);
 
     void onClose() {
       cancelToken?.cancel();
@@ -186,6 +188,10 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
     await _dio.get(
       url,
       cancelToken: cancelToken,
+      options: Options(
+        headers: akamaiHeaders,
+        responseType: ResponseType.bytes,
+      ),
       onReceiveProgress: (count, total) {
         if (!mounted) {
           return;
@@ -210,6 +216,12 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
         }
       },
     );
+
+    final elapsed = DateTime.now().microsecondsSinceEpoch - start;
+    if (mounted && _cdnResList[index].value == null && downloaded > 0) {
+      _updateSpeedResult(index, downloaded, elapsed < 1 ? 1 : elapsed);
+    }
+    _tokens[index] = null;
   }
 
   void _updateSpeedResult(int index, int downloaded, int duration) {

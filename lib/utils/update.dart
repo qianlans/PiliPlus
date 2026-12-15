@@ -37,7 +37,8 @@ abstract final class Update {
       final data = res.data[0];
       final int latest =
           DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/ 1000;
-      if (BuildConfig.buildTime >= latest) {
+      if (data['tag_name'] == BuildConfig.versionName ||
+          BuildConfig.buildTime >= latest) {
         if (!isAuto) {
           SmartDialog.showToast('已是最新版本');
         }
@@ -119,12 +120,15 @@ abstract final class Update {
   static Future<void> onDownload(Map data, {String? ext}) async {
     SmartDialog.dismiss();
     try {
-      void download(String plat) {
+      void download(String plat, {String? assetExt}) {
+        final targetExt = assetExt ?? ext;
         if (data['assets'].isNotEmpty) {
           for (Map<String, dynamic> i in data['assets']) {
             final String name = i['name'];
             if (name.contains(plat) &&
-                (ext == null || ext.isEmpty ? true : name.endsWith(ext))) {
+                (targetExt == null || targetExt.isEmpty
+                    ? true
+                    : name.endsWith(targetExt))) {
               PageUtils.launchURL(i['browser_download_url']);
               return;
             }
@@ -137,7 +141,7 @@ abstract final class Update {
         // 获取设备信息
         AndroidDeviceInfo androidInfo = await DeviceInfoPlugin().androidInfo;
         // [arm64-v8a]
-        download(androidInfo.supportedAbis.first);
+        download(androidInfo.supportedAbis.first, assetExt: '.apk');
       } else {
         download(Platform.operatingSystem);
       }

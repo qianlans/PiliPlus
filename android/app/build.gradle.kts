@@ -55,7 +55,7 @@ android {
     }
 
     buildFeatures {
-        if (project.hasProperty("dev")) {
+        if (project.hasProperty("dev") || project.hasProperty("btr")) {
             resValues = true
         }
     }
@@ -65,7 +65,14 @@ android {
             signingConfig = config ?: signingConfigs["debug"]
         }
         release {
-            if (project.hasProperty("dev")) {
+            if (project.hasProperty("btr")) {
+                applicationIdSuffix = ".btr"
+                resValue(
+                    type = "string",
+                    name = "app_name",
+                    value = "PiliPlus BTR",
+                )
+            } else if (project.hasProperty("dev")) {
                 applicationIdSuffix = ".dev"
                 resValue(
                     type = "string",

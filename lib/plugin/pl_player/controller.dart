@@ -18,6 +18,7 @@ import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_shot/data.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
+import 'package:PiliPlus/plugin/pl_player/akamai.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/double_tap_type.dart';
@@ -929,6 +930,20 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     };
 
     String video = dataSource.videoSource;
+    // Keep the signed URLs intact. Open-ended ranges can return HTTP 403.
+    if (!isLive &&
+        dataSource is NetworkSource &&
+        useBoundedRanges(
+          dataSource.videoSource,
+          dataSource.audioSource,
+          audioOnly: onlyPlayAudio.value,
+        )) {
+      final existingLavf = extras['stream-lavf-o'];
+      extras['stream-lavf-o'] =
+          (existingLavf == null || existingLavf.isEmpty)
+              ? 'request_size=4194304'
+              : '$existingLavf,request_size=4194304';
+    }
     if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
       if (onlyPlayAudio.value) {
         video = audio;

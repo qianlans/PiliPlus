@@ -718,6 +718,14 @@ class VideoDetailController extends GetxController
     return bestVideo ?? videoList.first;
   }
 
+  void _setDashAudio(AudioItem? item) {
+    _dashAudio = item;
+    currentAudioQa = item == null ? null : AudioQuality.fromCode(item.id);
+    audioUrl = item == null
+        ? ''
+        : VideoUtils.getCdnUrl(item.playUrls, isAudio: true);
+  }
+
   /// 更新画质、音质
   void updatePlayer() {
     final currentVideoQa = this.currentVideoQa.value;
@@ -732,13 +740,16 @@ class VideoDetailController extends GetxController
     videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
     /// 根据currentAudioQa 重新设置audioUrl
-    if (currentAudioQa != null) {
-      final firstAudio = data.dash!.audio!.firstWhere(
-        (i) => i.id == currentAudioQa!.code,
-        orElse: () => data.dash!.audio!.first,
+    final audio = data.dash?.audio;
+    if (audio == null || audio.isEmpty) {
+      _setDashAudio(null);
+    } else if (currentAudioQa case final quality?) {
+      _setDashAudio(
+        audio.firstWhere(
+          (i) => i.id == quality.code,
+          orElse: () => audio.first,
+        ),
       );
-      _dashAudio = firstAudio;
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
     }
 
     playerInit();
@@ -757,7 +768,7 @@ class VideoDetailController extends GetxController
     return null;
   }
 
-  Future<void> playerInit({
+  Future<PlaybackOpenResult> playerInit({
     bool? autoplay,
     bool autoFullScreenFlag = false,
   }) async {
@@ -769,7 +780,7 @@ class VideoDetailController extends GetxController
         VideoUtils.cdnService == CDNService.adaptive &&
         data.dash != null &&
         firstVideo.playUrls.contains(videoUrl);
-    await plPlayerController.setDataSource(
+    final opened = await plPlayerController.setDataSource(
       isFileSource
           ? FileSource(
               dir: args['dirPath'],
@@ -814,7 +825,8 @@ class VideoDetailController extends GetxController
       onRefreshPlayUrl: isFileSource ? null : _refreshExpiredPlayUrl,
     );
 
-    if (isClosed) return;
+    if (isClosed) return .superseded;
+    if (opened != PlaybackOpenResult.opened) return opened;
 
     if (plPlayerController.enableBlock) {
       initSkip();
@@ -831,6 +843,7 @@ class VideoDetailController extends GetxController
     }
 
     defaultST = null;
+    return .opened;
   }
 
   bool isQuerying = false;
@@ -878,6 +891,7 @@ class VideoDetailController extends GetxController
     final cid = this.cid.value;
     final language = currLang.value;
     final oldData = data;
+    final source = plPlayerController.dataSource;
     // 期间切换了视频、语言，已重新获取，或页面已被覆盖
     bool isOutdated() =>
         isClosed ||
@@ -886,7 +900,8 @@ class VideoDetailController extends GetxController
         this.bvid != bvid ||
         this.cid.value != cid ||
         currLang.value != language ||
-        !identical(data, oldData);
+        !identical(data, oldData) ||
+        !identical(plPlayerController.dataSource, source);
 
     final result = await _getVideoUrl(VideoQuality.hdrVivid.code);
     if (isOutdated()) return false;
@@ -920,18 +935,17 @@ class VideoDetailController extends GetxController
         final item =
             audio.firstWhereOrNull((i) => i.id == code) ??
             VideoUtils.findTargetAudio(audio, code);
-        _dashAudio = item;
-        audioUrl = VideoUtils.getCdnUrl(item.playUrls, isAudio: true);
-        currentAudioQa = AudioQuality.fromCode(item.id);
+        _setDashAudio(item);
       } else {
-        _dashAudio = null;
-        audioUrl = '';
+        _setDashAudio(null);
       }
 
       defaultST = null;
       playedTime = plPlayerController.resumePosition;
-      await playerInit(autoplay: plPlayerController.playerStatus.isPlaying);
-      return !isClosed;
+      final result = await playerInit(
+        autoplay: plPlayerController.playerStatus.isPlaying,
+      );
+      return result == PlaybackOpenResult.opened;
     }
     return false;
   }
@@ -1026,7 +1040,7 @@ class VideoDetailController extends GetxController
             videoUrl = VideoUtils.getCdnUrl(durl.single.playUrls);
           }
 
-          audioUrl = '';
+          _setDashAudio(null);
 
           // 实际为FLV/MP4格式，但已被淘汰，这里仅做兜底处理
           final videoQuality = VideoQuality.fromFormat(
@@ -1083,19 +1097,15 @@ class VideoDetailController extends GetxController
       _setVideoHeight();
       videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
-      AudioItem? firstAudio;
       final audioList = dash.audio;
-      if (audioList != null && audioList.isNotEmpty) {
-        firstAudio = VideoUtils.findTargetAudio(
-          audioList,
-          plPlayerController.cacheAudioQa,
-        );
-        _dashAudio = firstAudio;
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
-        currentAudioQa = AudioQuality.fromCode(firstAudio.id);
-      } else {
-        audioUrl = '';
-      }
+      _setDashAudio(
+        audioList == null || audioList.isEmpty
+            ? null
+            : VideoUtils.findTargetAudio(
+                audioList,
+                plPlayerController.cacheAudioQa,
+              ),
+      );
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {
       _autoPlay.value = false;

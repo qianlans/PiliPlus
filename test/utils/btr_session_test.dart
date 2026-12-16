@@ -8,14 +8,19 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   const mib = 1 << 20;
+  const kib = 1 << 10;
   const length = 24 * mib + 117;
   late HttpServer server;
   late HttpClient client;
   late BtrSession session;
   late List<String> paths, logs;
   final sizes = <int>[];
+  final rateLimit = <String, String>{};
   int active = 0, peak = 0;
-  Uri origin(String path) => Uri.parse('http://127.0.0.1:${server.port}/$path');
+  // Scores are kept per host. "@path" is the same server under another host.
+  Uri origin(String path) => path.startsWith('@')
+      ? Uri.parse('http://localhost:${server.port}/${path.substring(1)}')
+      : Uri.parse('http://127.0.0.1:${server.port}/$path');
   String register(
     List<String> paths, {
     int bitrate = 800000,
@@ -47,7 +52,16 @@ void main() {
     expect(pos, last + 1);
   }
 
+  Future<BtrSession> open({String network = 'wifi'}) => BtrSession.start(
+    network: network,
+    speed: () => 1,
+    userAgent: 'test',
+    log: logs.add,
+  );
+
   setUp(() async {
+    BtrSession.resetHistoryForTest();
+    rateLimit.clear();
     client = HttpClient();
     paths = [];
     sizes.clear();
@@ -73,12 +87,19 @@ void main() {
           out.statusCode = 403;
           return;
         }
-        if (path == 'slow')
+        if (path == '429' || path == '412' || (path == 'busy' && start > mib)) {
+          out.statusCode = path == '412' ? 412 : 429;
+          rateLimit.forEach(out.headers.set);
+          return;
+        }
+        if (path == 'slow') {
           await Future<void>.delayed(const Duration(milliseconds: 350));
-        if (path == 'parallel')
+        }
+        if (path == 'parallel' || path == 'busy') {
           await Future<void>.delayed(
             Duration(milliseconds: start % 3 * 14 + 65),
           );
+        }
         if (path == 'drop') {
           final socket = await out.detachSocket(writeHeaders: false);
           socket.destroy();
@@ -94,6 +115,21 @@ void main() {
           bytes[i] = (start + i) % 251;
         }
         out.contentLength = bytes.length;
+        if (path.startsWith('rate')) {
+          final rate = int.parse(path.substring(4)) * kib;
+          final watch = Stopwatch()..start();
+          for (int sent = 0; sent < bytes.length;) {
+            await Future<void>.delayed(const Duration(milliseconds: 50));
+            final due = min(
+              bytes.length,
+              watch.elapsedMicroseconds * rate ~/ 1000000,
+            );
+            out.add(Uint8List.sublistView(bytes, sent, due));
+            await out.flush();
+            sent = due;
+          }
+          return;
+        }
         out.add(bytes);
       } finally {
         active--;
@@ -102,12 +138,7 @@ void main() {
         } catch (_) {}
       }
     });
-    session = await BtrSession.start(
-      network: 'wifi',
-      speed: () => 1,
-      userAgent: 'test',
-      log: logs.add,
-    );
+    session = await open();
   });
   tearDown(() async {
     session.close();
@@ -135,7 +166,8 @@ void main() {
     expect(paths, containsAll(['wrong', '403', 'drop', 'ok']));
   });
   test('switch after initial probe without corrupting payload', () async {
-    await verify(register(['late', 'ok']), 0, 2 * mib);
+    // Audio never races, so the first piece always comes from "late".
+    await verify(register(['late', 'ok'], audio: true), 0, 2 * mib);
     expect(paths, containsAllInOrder(['late', 'late', 'ok']));
   });
   test('1 to 2 to 4 lanes, out-of-order completion, exact output', () async {
@@ -216,20 +248,82 @@ void main() {
     'short seek prefix, full sequential request and short backwards seek',
     () async {
       final url = register(['ok']);
-      await verify(url, 0, 4 * mib - 1);
-      await verify(url, 4 * mib, 8 * mib - 1);
-      await verify(url, mib, 5 * mib - 1);
-      expect(sizes, [
-        131072,
-        4 * mib - 131072,
-        4 * mib,
-        131072,
-        4 * mib - 131072,
-      ]);
+      // Later sizes follow the measured rate, the first one never does.
+      Future<List<int>> request(int from) async {
+        sizes.clear();
+        await verify(url, from, from + 4 * mib - 1);
+        expect(sizes.reduce((a, b) => a + b), 4 * mib);
+        expect(sizes.length, lessThanOrEqualTo(10));
+        return sizes.toList();
+      }
+
+      expect((await request(0)).first, 64 * kib);
+      expect((await request(4 * mib)).first, greaterThanOrEqualTo(512 * kib));
+      expect((await request(mib)).first, 64 * kib);
     },
   );
+  test(
+    'steady slow single lanes deliver a whole 4 MiB range in few requests',
+    () async {
+      final other = await open();
+      addTearDown(other.close);
+      final watch = Stopwatch()..start();
+      await Future.wait([
+        verify(register(['rate192']), 0, 4 * mib - 1),
+        verify(
+          other.register([origin('rate110')], bitrate: 800000, audio: true),
+          0,
+          4 * mib - 1,
+        ),
+      ]);
+      // Longer than the former 16 s limit, which used to cut such links off.
+      expect(watch.elapsed.inSeconds, greaterThan(30));
+      expect(
+        paths.where((p) => p == 'rate192').length,
+        inInclusiveRange(3, 10),
+      );
+      expect(
+        paths.where((p) => p == 'rate110').length,
+        inInclusiveRange(9, 18),
+      );
+      expect(logs.any((s) => !s.endsWith('retries=0')), isFalse);
+    },
+    timeout: const Timeout(Duration(seconds: 90)),
+  );
+  test('Retry-After is clamped and only numeric values count', () {
+    expect(throttleWindow(null).inSeconds, 120);
+    expect(throttleWindow('Wed, 21 Oct 2026 07:28:00 GMT').inSeconds, 120);
+    expect(throttleWindow('5').inSeconds, 60);
+    expect(throttleWindow(' 90 ').inSeconds, 90);
+    expect(throttleWindow('86400').inSeconds, 300);
+  });
+  for (final code in ['429', '412']) {
+    test('$code falls back on one lane without hedging', () async {
+      final url = register([code, '@parallel'], bitrate: 1000000000000);
+      expect(session.isRateLimited, isFalse);
+      await verify(url, 0, 8 * mib);
+      expect(session.isRateLimited, isTrue);
+      expect(peak, lessThanOrEqualTo(2));
+      expect(paths.where((p) => p == code).length, 1);
+      peak = 0;
+      await verify(url, 12 * mib, 20 * mib);
+      expect(peak, 1);
+      expect(paths.where((p) => p == code).length, 1);
+      expect(logs.any((s) => s.contains('2 路')), isFalse);
+    });
+  }
+  test('429 in the middle drops back to one lane at once', () async {
+    rateLimit['retry-after'] = '61';
+    final url = register(['busy', '@slow'], bitrate: 1000000000000);
+    await verify(url, 0, 6 * mib);
+    expect(session.isRateLimited, isTrue);
+    expect(logs.last, contains('1 路'));
+    peak = 0;
+    await verify(url, 12 * mib, null);
+    expect(peak, 1);
+  });
   test('stalled transfer is hedged and duplicate data is discarded', () async {
-    final url = register(['stall', 'ok']);
+    final url = register(['stall', 'ok'], audio: true);
     await verify(url, 0, 2 * mib - 1);
     expect(paths, containsAllInOrder(['stall', 'stall', 'ok']));
     expect(active, 1);

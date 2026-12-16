@@ -5,7 +5,17 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-const _mib = 1024 * 1024;
+const _kib = 1024;
+const _mib = 1024 * _kib;
+
+/// How long to stay on one lane after HTTP 412/429. Only a numeric
+/// `Retry-After` is honoured, and only within sane limits.
+Duration throttleWindow(String? retryAfter) {
+  final seconds = int.tryParse(retryAfter?.trim() ?? '');
+  return Duration(seconds: seconds == null ? 120 : seconds.clamp(60, 300));
+}
+
+bool _isFuture(DateTime? time) => time?.isAfter(DateTime.now()) ?? false;
 
 List<Uri> signedMirrors(Iterable<String> urls) {
   final byHost = <String, Uri>{};
@@ -30,7 +40,9 @@ class _Score {
   double rate = 0;
   DateTime? measured;
   DateTime? retryAfter;
-  bool get cooling => retryAfter?.isAfter(DateTime.now()) ?? false;
+  // Kept apart: a sibling lane finishing late must not lift a rate limit.
+  DateTime? throttledUntil;
+  bool get cooling => _isFuture(retryAfter) || _isFuture(throttledUntil);
   double get weight => cooling
       ? -1
       : (measured != null &&
@@ -43,6 +55,15 @@ class _Score {
     measured = DateTime.now();
     retryAfter = null;
   }
+}
+
+class _FetchFailure implements Exception {
+  final int statusCode;
+  final String? retryAfter;
+  _FetchFailure(this.statusCode, this.retryAfter);
+
+  bool get rateLimited => statusCode == 429 || statusCode == 412;
+  bool get denied => statusCode == 403 || statusCode == 410;
 }
 
 class _Block {
@@ -64,12 +85,19 @@ class _Track {
   int fast = 0;
   int retries = 0;
   int generation = 0;
+
+  /// Bytes per second of one lane, from the last delivered block.
+  double? lastRate;
+
+  /// Origins whose latest answer was 403/410, i.e. probably expired links.
+  final denied = <Uri>{};
   _Track(this.urls, this.bitrate, this.audio);
 }
 
 /// One server per media, shared by its two tracks. mpv owns the playback cache.
 class BtrSession {
   static final _history = <String, _Score>{};
+  static void resetHistoryForTest() => _history.clear();
   static String summary = '播放时自动选优';
   final String network;
   final double Function() speed;
@@ -79,6 +107,7 @@ class BtrSession {
   final String _secret;
   bool _closed = false;
   int _active = 0;
+  DateTime? _throttledUntil;
   final void Function(String) log;
   BtrSession._(
     this._server,
@@ -104,7 +133,7 @@ class BtrSession {
       ..autoUncompress = false
       ..userAgent = userAgent
       ..maxConnectionsPerHost = 6
-      ..connectionTimeout = const Duration(seconds: 4)
+      ..connectionTimeout = const Duration(seconds: 5)
       ..idleTimeout = const Duration(seconds: 15);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.idleTimeout = const Duration(seconds: 20);
@@ -134,6 +163,35 @@ class BtrSession {
   _Score _score(Uri url) =>
       _history.putIfAbsent('$network:${url.host}', _Score.new);
 
+  bool get isRateLimited => _isFuture(_throttledUntil);
+
+  void _throttle(Uri url, String? retryAfter) {
+    final until = DateTime.now().add(throttleWindow(retryAfter));
+    _score(url).throttledUntil = until;
+    if (_throttledUntil?.isAfter(until) != true) _throttledUntil = until;
+    for (final t in _tracks.values) {
+      t
+        ..width = 1
+        ..fast = 0;
+    }
+  }
+
+  // Aim at 2.5-3 s per piece: mpv gives up on a read after 5 s without data,
+  // and it only ever receives complete, verified pieces.
+  int _pieceSize(_Track t, {required bool initial}) {
+    if (initial) return 64 * _kib;
+    final size = switch (t.lastRate) {
+      null => 512 * _kib,
+      >= 1.5 * _mib => 2 * _mib,
+      >= 384.0 * _kib => _mib,
+      >= 160.0 * _kib => 512 * _kib,
+      >= 80.0 * _kib => 256 * _kib,
+      _ => 128 * _kib,
+    };
+    if (t.width == 1) return size;
+    return max(128 * _kib, min(size, min(_mib, 4 * _mib ~/ t.width)));
+  }
+
   // Bound the read even if the origin ignores Range. Only complete, correctly
   // positioned blocks may enter the response, including the short last block.
   Future<_Block> _fetch(_Track t, Uri url, int start, int end) async {
@@ -154,9 +212,13 @@ class BtrSession {
       );
       final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$')
           .firstMatch(response.headers.value('content-range') ?? '');
-      if (response.statusCode != 206 || match == null) {
-        throw const FormatException();
+      if (response.statusCode != 206) {
+        throw _FetchFailure(
+          response.statusCode,
+          response.headers.value('retry-after'),
+        );
       }
+      if (match == null) throw const FormatException();
       final total = int.parse(match[3]!);
       final last = min(end, total - 1);
       final n = last - start + 1;
@@ -170,8 +232,9 @@ class BtrSession {
       unread = null;
       final bytes = Uint8List(n);
       int pos = 0;
+      // Slow but steady is fine; only silence, or a tarpit, is a failure.
       await for (final chunk in response.timeout(const Duration(seconds: 4))) {
-        if (pos + chunk.length > n || watch.elapsed.inSeconds > 16) {
+        if (pos + chunk.length > n || watch.elapsed.inSeconds > 60) {
           throw const FormatException();
         }
         bytes.setRange(pos, pos + chunk.length, chunk);
@@ -181,17 +244,27 @@ class BtrSession {
         throw const FormatException();
       }
       final rate = n * 1000000 / max(watch.elapsedMicroseconds, 1);
-      if (n >= 65536) _score(url).sample(rate);
+      if (n >= 64 * _kib) _score(url).sample(rate);
+      t.denied.remove(url);
       return _Block(bytes, total, url, rate);
-    } catch (_) {
+    } catch (error) {
       if (unread != null) {
         await unread.listen(null, onError: (Object _) {}).cancel();
       }
       request?.abort();
       if (!_closed) {
-        _score(url).retryAfter = DateTime.now().add(
-          const Duration(seconds: 30),
-        );
+        if (error is _FetchFailure && error.rateLimited) {
+          _throttle(url, error.retryAfter);
+        } else {
+          _score(url).retryAfter = DateTime.now().add(
+            const Duration(seconds: 30),
+          );
+        }
+        if (error is _FetchFailure && error.denied) {
+          t.denied.add(url);
+        } else {
+          t.denied.remove(url);
+        }
       }
       rethrow;
     }
@@ -199,6 +272,7 @@ class BtrSession {
 
   // The winning probe IS the first piece. On Wi-Fi, race at most two
   // uncached candidates. For a slow piece start just one delayed duplicate.
+  // A rate limited session never duplicates; it only falls back on failure.
   Future<_Block?> _read(
     _Track t,
     int start,
@@ -239,6 +313,7 @@ class BtrSession {
     unawaited(next());
     if (choices.isNotEmpty &&
         network == 'wifi' &&
+        !isRateLimited &&
         !_score(choices.first).cooling) {
       if (probe &&
           t.selected == null &&
@@ -246,7 +321,9 @@ class BtrSession {
           !t.audio) {
         unawaited(next());
       } else {
-        timer = Timer(Duration(milliseconds: probe ? 650 : 2500), next);
+        timer = Timer(Duration(milliseconds: probe ? 650 : 2500), () {
+          if (!isRateLimited) unawaited(next());
+        });
       }
     }
     final answer = await result.future;
@@ -255,7 +332,12 @@ class BtrSession {
   }
 
   void _adapt(_Track t, _Block block) {
-    if (t.audio || network != 'wifi' || block.data.length < 256 * 1024) return;
+    if (t.audio ||
+        network != 'wifi' ||
+        isRateLimited ||
+        block.data.length < 256 * _kib) {
+      return;
+    }
     final target = max(t.bitrate, 1000000) * speed() / 8;
     if (block.rate * t.width < target * 1.5) {
       t.width = min(4, t.width * 2);
@@ -325,7 +407,7 @@ class BtrSession {
       while (cursor <= limit && !stale()) {
         final initial = quickStart && cursor == start;
         final width = initial ? 1 : track.width;
-        final size = initial ? 128 * 1024 : 4 * _mib ~/ width;
+        final size = _pieceSize(track, initial: initial);
         while (pending.length < width && next <= limit) {
           final last = min(limit, next + size - 1);
           pending.add(_read(track, next, last, generation, initial));
@@ -360,6 +442,7 @@ class BtrSession {
           track.fast = 0;
         }
         track.selected = block.origin;
+        if (block.data.length >= 64 * _kib) track.lastRate = block.rate;
         final previous = track.width;
         _adapt(track, block);
         if (changed || previous != track.width || cursor == start) {

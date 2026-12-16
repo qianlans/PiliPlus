@@ -2,21 +2,29 @@ name: BTR · Android + iOS
 
 on:
   push:
-    branches: [ci/btr-dual-release]
+    branches: ['btr/**']
     tags: ['*.*.*-btr.*']
+  pull_request:
+    branches: ['btr/**']
+    types: [opened, reopened, synchronize]
   workflow_dispatch:
 
-# Only a protected stable tag may prepare a draft. Branch and manual runs
-# always create test artifacts, without credentials or write access.
+# Only a protected stable tag may prepare a draft. PR, branch and manual
+# runs always create test artifacts, without credentials or write access.
 permissions:
   contents: read
 concurrency:
   group: btr-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+env:
+  BTR_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
   build:
-    if: github.repository == 'qianlans/PiliPlus'
+    if: >-
+      github.repository == 'qianlans/PiliPlus' &&
+      (github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository)
     strategy:
       fail-fast: false
       matrix:
@@ -32,10 +40,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ env.BTR_SOURCE_SHA }}
       - name: Check release metadata and generate Dart defines
         run: |
           python3 -m unittest discover -s .github/btr
-          python3 .github/btr/package.py prepare
+          # The helper checks HEAD against GITHUB_SHA. PRs build the head, not GitHub's synthetic merge.
+          GITHUB_SHA="$BTR_SOURCE_SHA" python3 .github/btr/package.py prepare
       - if: matrix.platform == 'android'
         uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
@@ -71,10 +81,10 @@ jobs:
             test/utils/cdn_speed_test_range_test.dart
       - name: Build and inspect ${{ matrix.platform }}
         shell: bash
-        run: bash .github/btr/build.sh ${{ matrix.platform }}
+        run: GITHUB_SHA="$BTR_SOURCE_SHA" bash .github/btr/build.sh ${{ matrix.platform }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: btr-${{ matrix.platform }}-test-${{ github.sha }}
+          name: btr-${{ matrix.platform }}-test-${{ env.BTR_SOURCE_SHA }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
@@ -88,18 +98,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ env.BTR_SOURCE_SHA }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: btr-*-test-${{ github.sha }}
+          pattern: btr-*-test-${{ env.BTR_SOURCE_SHA }}
           merge-multiple: true
           path: dist
       - name: Verify the pair and create candidate checksums
         run: |
-          python3 .github/btr/package.py collect
+          GITHUB_SHA="$BTR_SOURCE_SHA" python3 .github/btr/package.py collect
           echo 'Test APK uses a temporary debug key. Do NOT uninstall your signed BTR app to install it. IPA needs local signing.' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: btr-candidate-${{ github.sha }}
+          name: btr-candidate-${{ env.BTR_SOURCE_SHA }}
           path: dist/
           if-no-files-found: error
           retention-days: 14
@@ -122,7 +133,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: btr-candidate-${{ github.sha }}
+          name: btr-candidate-${{ env.BTR_SOURCE_SHA }}
           path: dist
       - name: Check protected tag and candidate before accessing the key
         run: |

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import zipfile
+from xml.parsers.expat import ExpatError
 
 REPO = "qianlans/PiliPlus"
 BUNDLE = "com.example.piliplus.btr"
@@ -104,13 +105,24 @@ def inspect_apk(cfg, apk, release):
 
 
 def entitlements():
-    # A genuinely unsigned Runner has no entitlements. Fail closed on other codesign errors.
-    result = subprocess.run(["codesign", "-d", "--entitlements", "-", PREFIX.rstrip("/")],
-                            capture_output=True, env={**os.environ, "LC_ALL": "C"})
+    # Apple's --xml output is a plist, unlike the raw entitlement blob.
+    result = subprocess.run(
+        ["codesign", "-d", "--entitlements", "-", "--xml", PREFIX.rstrip("/")],
+        capture_output=True, env={**os.environ, "LC_ALL": "C"},
+    )
+    payload = result.stdout.strip()
     if result.returncode:
-        require(b"not signed at all" in result.stderr, "cannot inspect Runner signature")
+        unsigned = re.fullmatch(rb"[^\r\n]+: code object is not signed at all", result.stderr.strip())
+        require(not payload and unsigned is not None, "cannot inspect Runner signature")
         return []
-    return sorted(plistlib.loads(result.stdout)) if result.stdout.strip() else []
+    if not payload:
+        return []  # Signed but no entitlement data.
+    try:
+        rights = plistlib.loads(result.stdout, fmt=plistlib.FMT_XML)
+    except (plistlib.InvalidFileException, ExpatError, ValueError) as exc:
+        raise ValueError("invalid Runner entitlements plist") from exc
+    require(isinstance(rights, dict), "Runner entitlements must be a plist dictionary")
+    return sorted(rights)
 
 
 def inspect_ipa(cfg, ipa):
@@ -129,10 +141,10 @@ def inspect_ipa(cfg, ipa):
 
 
 def altstore(cfg, ipa, info, rights):
-    require(not rights, "review new entitlements before distribution")
+    require(rights == [], "review new entitlements before distribution")
     permissions = {k: v for k, v in info.items() if "UsageDescription" in k}
     icon = "ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png"
-    return {"name": "PiliPlus BTR", "apps": [{
+    return {"name": "PiliPlus BTR", "identifier": BUNDLE + ".source", "apps": [{
         "name": info["CFBundleDisplayName"], "bundleIdentifier": info["CFBundleIdentifier"],
         "developerName": "qianlans", "localizedDescription": "Unofficial PiliPlus BTR fork (GPL-3.0).",
         "iconURL": f"https://raw.githubusercontent.com/{REPO}/{cfg['commit']}/{icon}",

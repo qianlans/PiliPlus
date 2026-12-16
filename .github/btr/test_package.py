@@ -1,4 +1,5 @@
 import plistlib
+from subprocess import CompletedProcess
 import tempfile
 import unittest
 import zipfile
@@ -44,6 +45,44 @@ class PackagingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.check_android(self.cfg, info, keys, True)
 
+    def test_entitlements_xml(self):
+        rights = {"get-task-allow": False, "application-identifier": "TEAM.com.example.piliplus.btr"}
+        with patch.object(p.subprocess, "run", return_value=CompletedProcess(
+            "codesign", 0, plistlib.dumps(rights), b"Executable=/tmp/Runner",
+        )) as command:
+            self.assertEqual(p.entitlements(), sorted(rights))
+        self.assertEqual(command.call_args.args[0],
+                         ["codesign", "-d", "--entitlements", "-", "--xml", p.PREFIX.rstrip("/")])
+        self.assertTrue(command.call_args.kwargs["capture_output"])
+        self.assertEqual(command.call_args.kwargs["env"]["LC_ALL"], "C")
+
+    def test_entitlements_absent(self):
+        for code, payload, stderr in (
+            (1, b"", b"Payload/Runner.app: code object is not signed at all\n"),
+            (0, b"", b"Executable=/tmp/Runner\n"),
+            (0, plistlib.dumps({}), b""),
+        ):
+            with self.subTest(code=code, payload=payload, stderr=stderr), patch.object(
+                p.subprocess, "run", return_value=CompletedProcess("codesign", code, payload, stderr),
+            ):
+                self.assertEqual(p.entitlements(), [])
+
+    def test_entitlements_errors_fail_closed(self):
+        unsigned = b"Payload/Runner.app: code object is not signed at all\n"
+        for code, payload, stderr in (
+            (1, b"", b"Payload/Runner.app: No such file or directory"),
+            (1, b"", b"Unexpected security error\n" + unsigned),
+            (1, plistlib.dumps({}), unsigned),
+            (0, b"\xfa\xde\x71\x71legacy-blob", b""),
+            (0, b"<plist><dict>", b""),
+            (0, plistlib.dumps(["not an entitlement dictionary"]), b""),
+        ):
+            with self.subTest(code=code, payload=payload, stderr=stderr), patch.object(
+                p.subprocess, "run", return_value=CompletedProcess("codesign", code, payload, stderr),
+            ):
+                with self.assertRaises(ValueError):
+                    p.entitlements()
+
     def test_altstore_uses_real_plist(self):
         info = dict(CFBundleIdentifier=p.BUNDLE, CFBundleDisplayName="PiliPlus BTR",
                     CFBundleVersion="56553", CFBundleShortVersionString="2.2.1",
@@ -54,7 +93,9 @@ class PackagingTest(unittest.TestCase):
                 z.writestr(p.PREFIX + "Info.plist", plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
                 for path in ("Runner", "Frameworks/App.framework/App", "Frameworks/Flutter.framework/Flutter"):
                     z.writestr(p.PREFIX + path, b"test")
-            app = p.altstore(self.cfg, ipa, p.inspect_ipa(self.cfg, ipa), [])["apps"][0]
+            source = p.altstore(self.cfg, ipa, p.inspect_ipa(self.cfg, ipa), [])
+            self.assertEqual(source["identifier"], "com.example.piliplus.btr.source")
+            app = source["apps"][0]
             self.assertEqual(app["appPermissions"]["privacy"], {"NSCameraUsageDescription": "Camera"})
             self.assertEqual(app["versions"][0]["buildVersion"], "56553")
             self.assertEqual(app["versions"][0]["marketingVersion"], "2.2.1-btr.3")

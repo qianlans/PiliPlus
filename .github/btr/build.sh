@@ -20,14 +20,18 @@ case "$1" in
     mkdir Payload
     mv build/ios/iphoneos/Runner.app Payload/
     app=Payload/Runner.app
-    xcrun lipo -verify_arch arm64 "$app/Runner"
-    xcrun lipo -verify_arch arm64 "$app/Frameworks/App.framework/App"
-    # Keep AltSign-compatible framework signatures, not an Apple ID on CI.
-    for fw in "$app"/Frameworks/*.framework; do
-      codesign --force --sign - --preserve-metadata=identifier,entitlements "$fw"
-      codesign --verify "$fw"
-    done
-    zip -qr9 "dist/PiliPlus_ios_${BTR_TAG}.ipa" "$app"
+    # lipo treats every argument after -verify_arch as an architecture.
+    xcrun lipo "$app/Runner" -verify_arch arm64
+    xcrun lipo "$app/Frameworks/App.framework/App" -verify_arch arm64
+    # Sign nested frameworks before their containers for AltSign compatibility.
+    # pipefail propagates a failed traversal, signing operation, or verification.
+    find "$app" -depth -type d -name '*.framework' -print0 |
+      while IFS= read -r -d '' fw; do
+        codesign --force --sign - --preserve-metadata=identifier,entitlements "$fw" || exit $?
+        codesign --verify "$fw" || exit $?
+      done
+    # Versioned frameworks contain symlinks covered by the code signature.
+    zip -qr9 -y "dist/PiliPlus_ios_${BTR_TAG}.ipa" "$app"
     python3 .github/btr/package.py ios
     ;;
   sign)

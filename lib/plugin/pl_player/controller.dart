@@ -158,6 +158,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   late DataSource dataSource;
   BtrSession? _btr;
+  final _btrQuota = BtrRecoveryQuota();
+  bool _btrRecovering = false;
+  bool _btrFailedAgain = false;
+  Future<bool> Function()? _onRefreshPlayUrl;
+  Future<bool>? _refreshingPlayUrl;
+  int _pauses = 0;
+  VoidCallback? _onInit;
 
   Timer? _timer;
 
@@ -727,10 +734,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Volume? volume,
     bool autoFullScreenFlag = false,
     int? rotate,
+    // 重新获取播放地址并从当前进度续播
+    Future<bool> Function()? onRefreshPlayUrl,
   }) async {
     try {
       _processing = true;
       this.isLive = isLive;
+      _onInit = onInit;
+      _onRefreshPlayUrl = onRefreshPlayUrl;
+      if (!isLive) _btrQuota.select('$bvid:$cid');
+      _startPosition = seekTo ?? Duration.zero;
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
       this.height = height;
@@ -958,6 +971,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             speed: () => playbackSpeed,
             dataSaver: Pref.btrDataSaver,
             bufferAheadSeconds: _bufferAheadSeconds,
+            onTerminalFailure: ({required likelyExpired}) {
+              // Once a file is open mpv reports no error, it just runs dry.
+              if (likelyExpired || isBuffering.value) _recoverBtr();
+            },
             userAgent: BrowserUa.pc,
             log: (event) {
               if (const bool.fromEnvironment('BTR_DIAG_LOG')) print(event);
@@ -996,30 +1013,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               dataSource.audioSource,
               audioOnly: onlyPlayAudio.value,
             ))) {
-      final existingLavf = extras['stream-lavf-o'];
-      extras['stream-lavf-o'] =
-          (existingLavf == null || existingLavf.isEmpty)
-              ? 'request_size=4194304'
-              : '$existingLavf,request_size=4194304';
+      _setBoundedRanges(extras, true);
       if (_btr == null && const bool.fromEnvironment('BTR_DIAG_LOG')) {
         print('PiliPlus Akamai VOD request_size=4194304');
       }
     }
 
     if (selectedAudio case final audio? when (audio.isNotEmpty)) {
-      if (onlyPlayAudio.value) {
-        video = audio;
-      } else {
-        // dely_open need provide length
-        video =
-            ('edl://'
-            '!no_chapters;'
-            // '!delay_open,media_type=video;'
-            '%${isFileSource ? utf8.encode(video).length : video.length}%$video;'
-            '!new_stream;!no_chapters;'
-            // '!delay_open,media_type=audio;'
-            '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio');
-      }
+      video = _joinTracks(video, audio);
       audioFilterExtras(volume, map: extras);
     }
 
@@ -1034,13 +1035,197 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     );
   }
 
+  String _joinTracks(String video, String? audio) {
+    if (audio == null || audio.isEmpty) return video;
+    if (onlyPlayAudio.value) return audio;
+    // dely_open need provide length
+    return ('edl://'
+        '!no_chapters;'
+        // '!delay_open,media_type=video;'
+        '%${isFileSource ? utf8.encode(video).length : video.length}%$video;'
+        '!new_stream;!no_chapters;'
+        // '!delay_open,media_type=audio;'
+        '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio');
+  }
+
+  static void _setBoundedRanges(Map<String, String> extras, bool bounded) {
+    final options = [
+      ...?extras['stream-lavf-o']
+          ?.split(',')
+          .where((e) => e.isNotEmpty && !e.startsWith('request_size=')),
+      if (bounded) 'request_size=$akamaiRequestSize',
+    ];
+    if (options.isEmpty) {
+      extras.remove('stream-lavf-o');
+    } else {
+      extras['stream-lavf-o'] = options.join(',');
+    }
+  }
+
+  Duration _startPosition = Duration.zero;
+  bool _restarting = false;
+
+  /// Where to continue after reopening. mpv reports zero while it is loading
+  /// a file, and goes on doing so if that fails.
+  Duration get resumePosition {
+    if (_restarting) return Duration.zero;
+    final position = _videoPlayerController?.state.position ?? Duration.zero;
+    return position > Duration.zero ? position : _startPosition;
+  }
+
+  /// Opens other addresses of the current media at the current position.
+  Future<bool> _reopen(
+    String video,
+    String? audio, {
+    required bool boundedRanges,
+  }) async {
+    final player = _videoPlayerController;
+    final media = player?.current.lastOrNull;
+    if (player == null || media == null) return false;
+    final extras = {...?media.extras};
+    _setBoundedRanges(extras, boundedRanges);
+    final start = _startPosition = resumePosition;
+    await player.open(
+      Media(
+        _joinTracks(video, audio),
+        start: start == Duration.zero ? null : start,
+        extras: extras.isEmpty ? null : extras,
+      ),
+      play: playerStatus.isPlaying,
+    );
+    // Restores the subtitle.
+    if (_playerCount != 0) _onInit?.call();
+    return true;
+  }
+
+  Future<bool> _reopenBtr(BtrSession btr) => _reopen(
+    btr.urlFor(audio: false) ?? dataSource.videoSource,
+    btr.urlFor(audio: true) ?? dataSource.audioSource,
+    boundedRanges: true,
+  );
+
+  Future<bool> _openDirectFallback(BtrSession btr) async {
+    final source = dataSource;
+    if (source is! NetworkSource) return false;
+    final fallback = selectDirectFallback(
+      videoSource: source.videoSource,
+      videoOrigins: source.videoOrigins,
+      audioSource: source.audioSource,
+      audioOrigins: source.audioOrigins,
+      audioOnly: onlyPlayAudio.value,
+    );
+    if (fallback == null || !_btrQuota.tryFallback()) return false;
+    btr.close();
+    _btr = null;
+    return _reopen(
+      fallback.video,
+      fallback.audio,
+      boundedRanges: fallback.boundedRanges,
+    );
+  }
+
+  /// Joins a refresh which is already running.
+  Future<bool> _triggerPlayUrlRefresh() {
+    if (_refreshingPlayUrl case final running?) return running;
+    final refresh = _onRefreshPlayUrl;
+    if (refresh == null || !_btrQuota.tryRefresh()) return Future.value(false);
+    return _refreshingPlayUrl = refresh()
+        .catchError((Object e) {
+          if (kDebugMode) debugPrint('refresh play url: $e');
+          return false;
+        })
+        .whenComplete(() => _refreshingPlayUrl = null);
+  }
+
+  static bool _isBtrOpenError(String event) =>
+      event.startsWith('Failed to open http://127.0.0.1:') ||
+      event.startsWith('Can not open external file http://127.0.0.1:');
+
+  /// Repairs playback through BTR: listen again, sign again, or open the
+  /// signed URLs directly. False if none of these applies.
+  Future<bool> _recoverBtr() async {
+    if (_btrRecovering) {
+      _btrFailedAgain = true;
+      return true;
+    }
+    _btrRecovering = true;
+    try {
+      // Do not reopen a player which is just being set up.
+      for (int i = 0; _processing && i < 50; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      final btr = _btr;
+      if (btr == null) return false;
+      bool replaced() => _playerCount == 0 || !identical(_btr, btr);
+
+      if (!await btr.probeAlive()) {
+        await btr.revive();
+        if (replaced()) return true;
+        if (!btr.isListenerDead) return await _reopenBtr(btr);
+      }
+      if (replaced()) return true;
+
+      final source = dataSource;
+      final expired =
+          btr.allOriginsExpired ||
+          btr.sawAuthOrExpiryFailure ||
+          isAnyOriginExpired([source.videoSource, ?source.audioSource]);
+      if (expired && await _triggerPlayUrlRefresh()) return true;
+      if (replaced()) return true;
+
+      return (btr.hasTerminalFailure || btr.isListenerDead) &&
+          await _openDirectFallback(btr);
+    } catch (e) {
+      if (kDebugMode) debugPrint('recover btr: $e');
+      return false;
+    } finally {
+      _btrRecovering = false;
+      // E.g. the new URLs were refused as well. The quota ends this.
+      if (_btrFailedAgain) {
+        _btrFailedAgain = false;
+        if (_btr?.hasTerminalFailure ?? false) _recoverBtr();
+      }
+    }
+  }
+
+  /// A long pause outlives the signed URLs, and the system may have closed the
+  /// listener meanwhile. Repair that before mpv runs into it.
+  Future<void> _prepareBtr({required bool repeat}) async {
+    final btr = _btr;
+    final state = _videoPlayerController?.state;
+    if (isLive || btr == null || state == null || _btrRecovering) return;
+    bool replaced() => _playerCount == 0 || !identical(_btr, btr);
+    _restarting =
+        repeat ||
+        (state.completed &&
+            state.duration - state.position < const Duration(seconds: 5));
+    // media_kit seeks to the start by itself after the end.
+    if (_restarting) _startPosition = Duration.zero;
+    try {
+      if (btr.allOriginsExpired) {
+        await _triggerPlayUrlRefresh();
+      } else if (!await btr.probeAlive()) {
+        // mpv may have noticed as well, then [_recoverBtr] does the rest.
+        if (replaced() || _btrRecovering) return;
+        final sameAddress = await btr.revive();
+        // mpv connects to the same address again by itself.
+        if (sameAddress || replaced() || btr.isListenerDead) return;
+        await _reopenBtr(btr);
+      }
+    } finally {
+      _restarting = false;
+    }
+  }
+
   Future<void>? refreshPlayer() {
     if (dataSource is FileSource) {
       return null;
     }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
       var media = ctr.current.last;
-      if (!isLive) media = media.copyWith(start: ctr.state.position);
+      if (!isLive) {
+        media = media.copyWith(start: _startPosition = resumePosition);
+      }
       return ctr.open(media, play: true);
     }
     return null;
@@ -1155,6 +1340,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       stream.position.listen((Duration position) {
         final posInSeconds = position.inSeconds;
 
+        // Not while another video is being opened: this may be the old one.
+        if (posInSeconds > 0 && !_processing) _startPosition = position;
+
         if (posInSeconds != this.position.value) {
           if (posInSeconds == 0 && playerStatus.isPlaying) {
             _updatePlaybackState(position: position);
@@ -1194,7 +1382,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             debugPrint(log.toString());
           }
         })),
-      stream.error.listen((String event) {
+      stream.error.listen((String event) async {
         if (dataSource is FileSource &&
             event.startsWith("Failed to open file")) {
           return;
@@ -1207,7 +1395,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
           return;
         }
-        if (event.startsWith("Failed to open https://") ||
+        final isBtrOpenError = _isBtrOpenError(event);
+        if (_btr != null &&
+            (isBtrOpenError ||
+                event.startsWith('tcp: ffurl_read returned ')) &&
+            await _recoverBtr()) {
+          return;
+        }
+        if (isBtrOpenError ||
+            event.startsWith("Failed to open https://") ||
             event.startsWith("Can not open external file https://") ||
             //tcp: ffurl_read returned 0xdfb9b0bb
             //tcp: ffurl_read returned 0xffffff99
@@ -1261,10 +1457,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_playerCount == 0) return;
 
     _heartDuration = position.inSeconds;
+    _startPosition = position;
 
     danmakuController?.clear();
     try {
       await _videoPlayerController?.seek(position);
+      // The old position may have been reported once more in the meantime.
+      if (!_processing) _startPosition = position;
       _updateIOSPip(position);
     } catch (e) {
       if (kDebugMode) debugPrint('seek failed: $e');
@@ -1302,6 +1501,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       await seekTo(Duration.zero);
     }
 
+    if (_btr != null) {
+      final pauses = _pauses;
+      await _prepareBtr(repeat: repeat);
+      // Paused, or left the page, while the URLs were being refreshed.
+      if (_playerCount == 0 || pauses != _pauses) return;
+    }
+
     await _videoPlayerController?.play();
 
     audioSessionHandler?.setActive(true);
@@ -1311,6 +1517,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
+    _pauses++;
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
@@ -1731,6 +1938,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _playerCount = 0;
     _btr?.close();
     _btr = null;
+    _onRefreshPlayUrl = null;
+    _onInit = null;
     if (removeSafeArea) {
       showSystemBar();
     }

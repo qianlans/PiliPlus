@@ -37,6 +37,141 @@ List<Uri> signedMirrors(Iterable<String> urls) {
   return byHost.values.take(4).toList();
 }
 
+/// When a signed URL stops working: `deadline` or `expires`, in seconds.
+DateTime? parseUrlDeadline(Uri uri) {
+  final Map<String, String> query;
+  try {
+    query = uri.queryParameters;
+  } catch (_) {
+    return null; // malformed percent encoding
+  }
+  for (final name in const ['deadline', 'expires']) {
+    final seconds = int.tryParse(query[name] ?? '');
+    if (seconds != null && seconds > 0 && seconds < 1 << 40) {
+      return DateTime.fromMillisecondsSinceEpoch(seconds * 1000);
+    }
+  }
+  return null;
+}
+
+/// URLs without a deadline never count as expired.
+bool isUrlExpired(
+  Uri uri, {
+  DateTime? now,
+  Duration margin = const Duration(seconds: 30),
+}) {
+  final deadline = parseUrlDeadline(uri);
+  return deadline != null &&
+      !deadline.isAfter((now ?? DateTime.now()).add(margin));
+}
+
+bool isAnyOriginExpired(
+  Iterable<String> urls, {
+  DateTime? now,
+  Duration margin = const Duration(seconds: 30),
+}) => urls.any((url) {
+  final uri = Uri.tryParse(url);
+  return uri != null && isUrlExpired(uri, now: now, margin: margin);
+});
+
+/// Picks signed URLs which mpv can open without the local server.
+///
+/// Akamai rejects open-ended ranges and mpv applies its request size to both
+/// tracks, so a single Akamai track requires [boundedRanges] for the pair.
+/// Returns null if a needed track has no usable URL left.
+({String video, String? audio, bool boundedRanges})? selectDirectFallback({
+  required String videoSource,
+  required List<String> videoOrigins,
+  required String? audioSource,
+  required List<String> audioOrigins,
+  required bool audioOnly,
+  DateTime? now,
+}) {
+  // The sources are what mpv would have opened without BTR. Everything else
+  // has to pass the same host check as for BTR.
+  List<String> usable(String source, List<String> origins) =>
+      {
+        source,
+        ...origins.where((url) => signedMirrors([url]).isNotEmpty),
+      }.where((url) {
+        final uri = Uri.tryParse(url);
+        return uri != null &&
+            (uri.isScheme('https') || uri.isScheme('http')) &&
+            uri.host.isNotEmpty &&
+            !isUrlExpired(uri, now: now);
+      }).toList();
+  bool isAkamai(String url) => Uri.parse(url).host.endsWith('.akamaized.net');
+
+  String? pick(List<String> urls, {required bool akamai}) {
+    for (final url in urls) {
+      if (isAkamai(url) == akamai) return url;
+    }
+    return null;
+  }
+
+  final videos = usable(videoSource, videoOrigins);
+  if (audioSource == null || audioSource.isEmpty) {
+    if (videos.isEmpty) return null;
+    final video = pick(videos, akamai: false) ?? videos.first;
+    return (video: video, audio: null, boundedRanges: isAkamai(video));
+  }
+  final audios = usable(audioSource, audioOrigins);
+  if (audios.isEmpty) return null;
+  if (audioOnly) {
+    // The video is not opened, so it may well have expired.
+    final audio = pick(audios, akamai: false) ?? audios.first;
+    return (
+      video: videos.firstOrNull ?? videoSource,
+      audio: audio,
+      boundedRanges: isAkamai(audio),
+    );
+  }
+  if (videos.isEmpty) return null;
+  for (final akamai in const [false, true]) {
+    final video = pick(videos, akamai: akamai);
+    final audio = pick(audios, akamai: akamai);
+    if (video != null && audio != null) {
+      return (video: video, audio: audio, boundedRanges: akamai);
+    }
+  }
+  return (video: videos.first, audio: audios.first, boundedRanges: true);
+}
+
+/// Automatic recovery per video. Reopening the same video does not refill it,
+/// otherwise an unplayable one would be refreshed forever.
+class BtrRecoveryQuota {
+  static const maxRefreshes = 2;
+  static const cooldown = Duration(seconds: 15);
+  String? _video;
+  int _refreshes = 0;
+  DateTime? _lastRefresh;
+  bool _usedFallback = false;
+
+  void select(String video) {
+    if (video == _video) return;
+    _video = video;
+    _refreshes = 0;
+    _lastRefresh = null;
+    _usedFallback = false;
+  }
+
+  bool tryRefresh({DateTime? now}) {
+    now ??= DateTime.now();
+    if (_refreshes >= maxRefreshes ||
+        (_lastRefresh != null && now.difference(_lastRefresh!) < cooldown)) {
+      return false;
+    }
+    _refreshes++;
+    _lastRefresh = now;
+    return true;
+  }
+
+  bool tryFallback() {
+    if (_usedFallback) return false;
+    return _usedFallback = true;
+  }
+}
+
 class _Score {
   double rate = 0;
   DateTime? measured;
@@ -165,6 +300,14 @@ class _Track {
 
   /// Origins whose latest answer was 403/410, i.e. probably expired links.
   final denied = <Uri>{};
+
+  /// The last piece could not be fetched from any origin...
+  bool failed = false;
+
+  /// ...because all of them answered 403/410.
+  bool failedDenied = false;
+
+  bool get expired => urls.every(isUrlExpired);
   _Track(this.urls, this.bitrate, this.audio);
 }
 
@@ -184,8 +327,15 @@ class BtrSession {
 
   /// Seconds mpv has buffered ahead of the playback position.
   final double Function()? bufferAheadSeconds;
+
+  /// No origin could deliver a piece mpv is waiting for.
+  final void Function({required bool likelyExpired})? onTerminalFailure;
   final HttpClient _client;
-  final HttpServer _server;
+  late HttpServer _server;
+  // HttpServer.port throws once the server is closed.
+  int _port = 0;
+  bool _listenerDead = false;
+  Future<bool>? _reviving;
   final _tracks = <String, _Track>{};
   final _requests = <_CancelToken>{};
   final String _secret;
@@ -196,12 +346,12 @@ class BtrSession {
   DateTime? _throttledUntil;
   final void Function(String) log;
   BtrSession._(
-    this._server,
     this._client,
     this.network,
     this.speed,
     this.dataSaver,
     this.bufferAheadSeconds,
+    this.onTerminalFailure,
     this.log,
     this._secret,
   );
@@ -213,6 +363,7 @@ class BtrSession {
     required void Function(String) log,
     bool dataSaver = false,
     double Function()? bufferAheadSeconds,
+    void Function({required bool likelyExpired})? onTerminalFailure,
   }) async {
     final random = Random.secure();
     final token = List.generate(
@@ -226,19 +377,31 @@ class BtrSession {
       ..connectionTimeout = const Duration(seconds: 5)
       ..idleTimeout = const Duration(seconds: 15);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.idleTimeout = const Duration(seconds: 20);
-    final session = BtrSession._(
-      server,
+    return BtrSession._(
       client,
       network,
       speed,
       dataSaver,
       bufferAheadSeconds,
+      onTerminalFailure,
       log,
       token,
-    );
-    server.listen(session._serve, onError: (Object _) {});
-    return session;
+    ).._listen(server);
+  }
+
+  void _listen(HttpServer server) {
+    _server = server;
+    _port = server.port;
+    _listenerDead = false;
+    server
+      ..idleTimeout = const Duration(seconds: 20)
+      ..listen(
+        _serve,
+        onError: (Object _) {},
+        onDone: () {
+          if (identical(server, _server)) _listenerDead = true;
+        },
+      );
   }
 
   String register(
@@ -248,8 +411,89 @@ class BtrSession {
   }) {
     final path = '/$_secret/${audio ? "a" : "v"}.m4s';
     _tracks[path] = _Track(List.unmodifiable(origins), bitrate, audio);
-    return 'http://127.0.0.1:${_server.port}$path';
+    return _url(path);
   }
+
+  String _url(String path) => 'http://127.0.0.1:$_port$path';
+
+  /// The present address of a registered track. Changes if [revive] had to
+  /// move to another port.
+  String? urlFor({required bool audio}) {
+    for (final MapEntry(:key, :value) in _tracks.entries) {
+      if (value.audio == audio) return _url(key);
+    }
+    return null;
+  }
+
+  /// A track has no signed URL left which is still valid.
+  bool get allOriginsExpired => _tracks.values.any((t) => t.expired);
+
+  /// The last piece of a track was refused with 403/410 by every origin.
+  bool get sawAuthOrExpiryFailure => _tracks.values.any((t) => t.failedDenied);
+
+  /// The last piece of a track could not be fetched at all. Like the above,
+  /// reset by the next piece which arrives.
+  bool get hasTerminalFailure => _tracks.values.any((t) => t.failed);
+
+  void _reportFailure(_Track t) {
+    t
+      ..failed = true
+      ..failedDenied = t.urls.every(t.denied.contains);
+    onTerminalFailure?.call(likelyExpired: t.failedDenied || t.expired);
+  }
+
+  /// Known to be gone, without asking. See [probeAlive].
+  bool get isListenerDead => _closed || _listenerDead;
+
+  /// Mobile systems may close a listening socket in the background without
+  /// telling, so connect to find out.
+  Future<bool> probeAlive() async {
+    if (isListenerDead) return false;
+    final server = _server;
+    try {
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        _port,
+        timeout: const Duration(seconds: 1),
+      );
+      socket.destroy();
+      return true;
+    } catch (_) {
+      if (identical(server, _server)) _listenerDead = true;
+      return false;
+    }
+  }
+
+  /// Listens again if necessary. True if the old addresses (still) work. If
+  /// not, use [urlFor], unless [isListenerDead] says that nothing helped.
+  Future<bool> revive() =>
+      _reviving ??= _revive().whenComplete(() => _reviving = null);
+
+  Future<bool> _revive() async {
+    if (await probeAlive()) return true;
+    if (_closed) return false;
+    try {
+      await _server.close(force: true).timeout(const Duration(seconds: 1));
+    } catch (_) {}
+    final port = _port;
+    for (final candidate in [port, 0]) {
+      final HttpServer server;
+      try {
+        server = await HttpServer.bind(InternetAddress.loopbackIPv4, candidate);
+      } catch (_) {
+        continue;
+      }
+      if (_closed) {
+        server.close(force: true).ignore();
+        return false;
+      }
+      _listen(server);
+      return _port == port;
+    }
+    return false;
+  }
+
+  Future<void> closeListenerForTest() => _server.close(force: true);
 
   void close() {
     if (_closed) return;
@@ -643,6 +887,7 @@ class BtrSession {
     );
     if (block == null) {
       out.statusCode = 502;
+      if (!cancel.cancelled) _reportFailure(track);
       return;
     }
     track.total = block.total;
@@ -685,13 +930,15 @@ class BtrSession {
     }
 
     bool started = false;
+    bool failed = false;
     try {
       final watch = Stopwatch()..start();
       // A seek must not wait for a large piece, so every discontinuity begins
       // with a short one.
       final quickStart = track.nextOffset != start || track.total == null;
       int cursor = start;
-      int limit = stop;
+      // Prefetching past the end would earn a 416 and cool a healthy origin.
+      int limit = track.total == null ? stop : min(stop, track.total! - 1);
       final pending = <Future<_Block?>>[];
       int next = start;
       while (cursor <= limit && !cancel.cancelled) {
@@ -716,9 +963,13 @@ class BtrSession {
         }
         final block = await pending.removeAt(0);
         if (block == null || cancel.cancelled) {
+          failed = !cancel.cancelled;
           throw const HttpException('range unavailable');
         }
-        track.total = block.total;
+        track
+          ..total = block.total
+          ..failed = false
+          ..failedDenied = false;
         limit = min(stop, block.total - 1);
         if (!started) {
           started = true;
@@ -755,6 +1006,7 @@ class BtrSession {
       if (!started && !cancel.cancelled) {
         sendHead('502 Bad Gateway', const {'Content-Length': '0'});
       }
+      if (failed) _reportFailure(track);
     } finally {
       try {
         // Everything is handed to the kernel before the socket goes away.

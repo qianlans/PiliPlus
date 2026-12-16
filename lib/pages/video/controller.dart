@@ -811,6 +811,7 @@ class VideoDetailController extends GetxController
       volume: volume,
       autoFullScreenFlag: autoFullScreenFlag,
       rotate: _rotate,
+      onRefreshPlayUrl: isFileSource ? null : _refreshExpiredPlayUrl,
     );
 
     if (isClosed) return;
@@ -860,13 +861,79 @@ class VideoDetailController extends GetxController
     );
   }
 
-  Future<void> _supplementVideoQualities() async {
+  Future<void> _supplementVideoQualities([PlayUrlModel? playUrl]) async {
+    final data = playUrl ?? this.data;
     final quality = data.missingVideoQualityBelowHighest;
     if (quality == -1) return;
     final result = await _getVideoUrl(quality);
     if (result case Success(:final response)) {
       data.dash!.video!.merge(response.dash?.video);
     }
+  }
+
+  /// 签名过期后重新获取地址，保持画质、编码、音质与进度。
+  Future<bool> _refreshExpiredPlayUrl() async {
+    if (isFileSource || isClosed || isQuerying) return false;
+    final bvid = this.bvid;
+    final cid = this.cid.value;
+    final language = currLang.value;
+    final oldData = data;
+    // 期间切换了视频、语言，已重新获取，或页面已被覆盖
+    bool isOutdated() =>
+        isClosed ||
+        isQuerying ||
+        !videoState.value ||
+        this.bvid != bvid ||
+        this.cid.value != cid ||
+        currLang.value != language ||
+        !identical(data, oldData);
+
+    final result = await _getVideoUrl(VideoQuality.hdrVivid.code);
+    if (isOutdated()) return false;
+    if (result case Success(:final response)) {
+      final video = response.dash?.video;
+      if (video == null || video.isEmpty) return false;
+      await _supplementVideoQualities(response);
+      final quality = currentVideoQa.value;
+      if (isOutdated() || quality == null) return false;
+
+      data = response;
+      if (video.any((i) => i.id == quality.code)) {
+        firstVideo = findVideoByQa(quality.code, setCodecs: true);
+      } else {
+        final (code, _, decode, item) = VideoUtils.findTargetVideo(
+          video,
+          quality.code,
+          response.acceptQuality,
+          response.supportFormats!,
+          preferCodecs,
+        );
+        firstVideo = item;
+        currentDecodeFormats = decode;
+        currentVideoQa.value = VideoQuality.fromCode(code);
+      }
+      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+
+      final audio = response.dash!.audio;
+      if (audio != null && audio.isNotEmpty) {
+        final code = currentAudioQa?.code ?? plPlayerController.cacheAudioQa;
+        final item =
+            audio.firstWhereOrNull((i) => i.id == code) ??
+            VideoUtils.findTargetAudio(audio, code);
+        _dashAudio = item;
+        audioUrl = VideoUtils.getCdnUrl(item.playUrls, isAudio: true);
+        currentAudioQa = AudioQuality.fromCode(item.id);
+      } else {
+        _dashAudio = null;
+        audioUrl = '';
+      }
+
+      defaultST = null;
+      playedTime = plPlayerController.resumePosition;
+      await playerInit(autoplay: plPlayerController.playerStatus.isPlaying);
+      return !isClosed;
+    }
+    return false;
   }
 
   Volume? volume;

@@ -13,7 +13,7 @@ void main() {
   late HttpClient client;
   late BtrSession session;
   late List<String> paths, logs;
-  final sizes = <int>[];
+  final sizes = <int>[], starts = <int>[];
   final rateLimit = <String, String>{};
   // Per path: body bytes written, and connections the client gave up on.
   final sent = <String, int>{}, aborted = <String, int>{};
@@ -90,6 +90,7 @@ void main() {
     client = HttpClient();
     paths = [];
     sizes.clear();
+    starts.clear();
     logs = [];
     active = peak = upstreamPeak = 0;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -104,6 +105,11 @@ void main() {
         final match = RegExp(r'^bytes=(\d+)-(\d+)$')
             .firstMatch(req.headers.value('range')!)!;
         final start = int.parse(match[1]!);
+        starts.add(start);
+        if (start >= length) {
+          out.statusCode = 416;
+          return;
+        }
         final end = min(length - 1, int.parse(match[2]!));
         sizes.add(end - start + 1);
         if (path == 'stall' && start > 0) {
@@ -324,6 +330,19 @@ void main() {
     await verify(register(['parallel'], bitrate: 1000000000000), 0, null);
     expect(peak, 4);
     expect(logs.any((s) => s.contains('4 路')), isTrue);
+  });
+  test('four lanes do not read past EOF for a sequential open range', () async {
+    final url = register(['parallel', '@unused'], bitrate: 1000000000000);
+    await verify(url, 0, length - mib - 1);
+    expect(BtrSession.summary, contains('4 路'));
+    paths.clear();
+    starts.clear();
+    await verify(url, length - mib, null);
+    await until(() => active == 0);
+    expect(starts, [length - mib]);
+    // Nor has the origin been cooled for it.
+    await verify(url, mib, mib + kib);
+    expect(paths, ['parallel', 'parallel']);
   });
   test('audio stays single lane despite high bitrate', () async {
     await verify(

@@ -6,6 +6,7 @@ import 'package:PiliPlus/http/api.dart';
 import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/utils/accounts/account.dart';
+import 'package:PiliPlus/utils/btr_update.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
@@ -21,24 +22,61 @@ abstract final class Update {
     if (kDebugMode) return;
     SmartDialog.dismiss();
     try {
+      final mobile = Platform.isAndroid || Platform.isIOS;
       final res = await Request().get(
         Api.latestApp,
+        queryParameters: mobile ? const {'per_page': 100} : null,
         options: Options(
           headers: {'user-agent': BrowserUa.mob},
           extra: {'account': const NoAccount()},
         ),
       );
-      if (res.data is Map || res.data.isEmpty) {
+      final releases = res.data;
+      if (releases is! List || releases.isEmpty) {
         if (!isAuto) {
           SmartDialog.showToast('检查更新失败，GitHub接口未返回数据，请检查网络');
         }
         return;
       }
-      final data = res.data[0];
-      final int latest =
-          DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/ 1000;
-      if (data['tag_name'] == BuildConfig.versionName ||
-          BuildConfig.buildTime >= latest) {
+      final String tag;
+      final String notes;
+      final bool newer;
+      final void Function(String? ext) download;
+      if (mobile) {
+        final abi = Platform.isAndroid
+            ? (await DeviceInfoPlugin().androidInfo).supportedAbis.firstOrNull
+            : null;
+        final update = BtrUpdate.select(
+          releases,
+          installed: BuildConfig.versionName,
+          platform: Platform.operatingSystem,
+          androidAbi: abi,
+        );
+        if (update == null) {
+          if (!isAuto) SmartDialog.showToast('未找到适用于当前设备的 BTR 正式版');
+          return;
+        }
+        tag = update.tag;
+        notes = update.notes;
+        newer = update.newer;
+        download = (_) {
+          SmartDialog.dismiss();
+          PageUtils.launchURL(update.downloadUrl);
+        };
+      } else {
+        // Desktop packages are still built with the upstream version scheme.
+        final data = releases.whereType<Map>().firstWhere(
+          (r) => r['draft'] == false && r['prerelease'] == false,
+        );
+        tag = data['tag_name'];
+        notes = data['body'] ?? '';
+        final created = DateTime.parse(data['created_at']);
+        newer =
+            tag != BuildConfig.versionName &&
+            BuildConfig.buildTime < created.millisecondsSinceEpoch ~/ 1000;
+        download = (ext) => _downloadDesktop(data, ext: ext);
+      }
+      if (!newer) {
         if (!isAuto) {
           SmartDialog.showToast('已是最新版本');
         }
@@ -48,7 +86,7 @@ abstract final class Update {
           builder: (context) {
             final colorScheme = ColorScheme.of(context);
             Widget downloadBtn(String text, {String? ext}) => TextButton(
-              onPressed: () => onDownload(data, ext: ext),
+              onPressed: () => download(ext),
               child: Text(text),
             );
             return AlertDialog(
@@ -60,14 +98,14 @@ abstract final class Update {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${data['tag_name']}',
+                        tag,
                         style: const TextStyle(fontSize: 20),
                       ),
                       const SizedBox(height: 8),
-                      Text('${data['body']}'),
+                      Text(notes),
                       TextButton(
                         onPressed: () => PageUtils.launchURL(
-                          '${Constants.sourceCodeUrl}/commits/main',
+                          '${Constants.sourceCodeUrl}/commits/$tag',
                         ),
                         child: Text(
                           "点此查看完整更新(即commit)内容",
@@ -105,49 +143,34 @@ abstract final class Update {
                   downloadBtn('deb', ext: 'deb'),
                   downloadBtn('targz', ext: 'tar.gz'),
                 ] else
-                  downloadBtn('Github'),
+                  downloadBtn(Platform.isIOS ? '下载 IPA' : 'GitHub'),
               ],
             );
           },
         );
       }
     } catch (e) {
+      if (!isAuto) SmartDialog.showToast('检查更新失败，请稍后重试');
       if (kDebugMode) debugPrint('failed to check update: $e');
     }
   }
 
-  // 下载适用于当前系统的安装包
-  static Future<void> onDownload(Map data, {String? ext}) async {
+  static void _downloadDesktop(Map data, {String? ext}) {
     SmartDialog.dismiss();
-    try {
-      void download(String plat, {String? assetExt}) {
-        final targetExt = assetExt ?? ext;
-        if (data['assets'].isNotEmpty) {
-          for (Map<String, dynamic> i in data['assets']) {
-            final String name = i['name'];
-            if (name.contains(plat) &&
-                (targetExt == null || targetExt.isEmpty
-                    ? true
-                    : name.endsWith(targetExt))) {
-              PageUtils.launchURL(i['browser_download_url']);
-              return;
-            }
-          }
-          throw UnsupportedError('platform not found: $plat');
+    final assets = data['assets'];
+    if (assets is List) {
+      for (final asset in assets.whereType<Map>()) {
+        final name = asset['name'];
+        final url = asset['browser_download_url'];
+        if (url is String &&
+            name is String &&
+            name.contains(Platform.operatingSystem) &&
+            (ext == null || name.endsWith('.$ext'))) {
+          PageUtils.launchURL(url);
+          return;
         }
       }
-
-      if (Platform.isAndroid) {
-        // 获取设备信息
-        AndroidDeviceInfo androidInfo = await DeviceInfoPlugin().androidInfo;
-        // [arm64-v8a]
-        download(androidInfo.supportedAbis.first, assetExt: '.apk');
-      } else {
-        download(Platform.operatingSystem);
-      }
-    } catch (e) {
-      if (kDebugMode) debugPrint('download error: $e');
-      PageUtils.launchURL('${Constants.sourceCodeUrl}/releases/latest');
     }
+    PageUtils.launchURL('${Constants.sourceCodeUrl}/releases/latest');
   }
 }

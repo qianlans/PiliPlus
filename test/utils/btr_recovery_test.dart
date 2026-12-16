@@ -56,15 +56,45 @@ void main() {
       List<String> videos,
       List<String>? audios, {
       bool audioOnly = false,
+      bool nativeBoundedRanges = true,
     }) => selectDirectFallback(
       videoSource: videos.first,
       videoOrigins: videos,
       audioSource: audios?.first,
       audioOrigins: audios ?? const [],
       audioOnly: audioOnly,
+      nativeBoundedRanges: nativeBoundedRanges,
       now: now,
     );
 
+    test('iOS proxy unavailable: never opens an unbounded Akamai track', () {
+      for (final audio in [
+        null,
+        [akamai],
+        [cos],
+      ]) {
+        expect(select([akamai], audio, nativeBoundedRanges: false), isNull);
+      }
+      expect(select([ali], [akamai], nativeBoundedRanges: false), isNull);
+      expect(
+        select([akamai, oldAli], null, nativeBoundedRanges: false),
+        isNull,
+      );
+    });
+    test('iOS proxy unavailable: retains fresh mirrors and audio-only', () {
+      expect(
+        select([akamai, ali], [akamai, cos], nativeBoundedRanges: false),
+        (video: ali, audio: cos, boundedRanges: false),
+      );
+      expect(
+        select([akamai], [cos], audioOnly: true, nativeBoundedRanges: false),
+        (video: akamai, audio: cos, boundedRanges: false),
+      );
+      expect(
+        select([ali], [akamai], audioOnly: true, nativeBoundedRanges: false),
+        isNull,
+      );
+    });
     test('prefers a pair without Akamai', () {
       expect(
         select([akamai, ali], [akamai, cos]),

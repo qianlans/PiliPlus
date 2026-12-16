@@ -44,9 +44,9 @@ jobs:
       - name: Ensure the target Android SDK is installed
         if: matrix.platform == 'android'
         run: |
-          if [[ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ||
+          if [[ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" ||
                 ! -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" ]]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37' 'build-tools;37.0.0'
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'build-tools;37.0.0'
           fi
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:

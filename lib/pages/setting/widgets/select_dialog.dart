@@ -7,7 +7,7 @@ import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
-import 'package:PiliPlus/plugin/pl_player/akamai.dart';
+import 'package:PiliPlus/pages/setting/widgets/cdn_speed_test.dart';
 import 'package:PiliPlus/plugin/pl_player/btr_session.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
@@ -85,30 +85,30 @@ class CdnSelectDialog extends StatefulWidget {
 
 class _CdnSelectDialogState extends State<CdnSelectDialog> {
   late final List<ValueNotifier<String?>> _cdnResList;
-  late final List<CancelToken?> _tokens;
+  late final CdnSpeedTest _speedTest;
   late final bool _cdnSpeedTest;
 
   @override
   void initState() {
     _cdnSpeedTest = Pref.cdnSpeedTest;
     if (_cdnSpeedTest) {
-      _dio =
-          Dio(
-              BaseOptions(
-                connectTimeout: const Duration(seconds: 15),
-                receiveTimeout: const Duration(seconds: 15),
-              ),
-            )
-            ..options.headers = {
-              'user-agent': BrowserUa.pc,
-              'referer': HttpString.baseUrl,
-            };
+      _speedTest = CdnSpeedTest(
+        Dio(
+            BaseOptions(
+              connectTimeout: const Duration(seconds: 15),
+              receiveTimeout: const Duration(seconds: 15),
+            ),
+          )
+          ..options.headers = {
+            'user-agent': BrowserUa.pc,
+            'referer': HttpString.baseUrl,
+          },
+      );
       final length = CDNService.values.length;
       _cdnResList = List.generate(
         length,
         (_) => ValueNotifier<String?>(null),
       );
-      _tokens = List.generate(length, (_) => CancelToken());
       _startSpeedTest();
     }
     super.initState();
@@ -117,13 +117,10 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
   @override
   void dispose() {
     if (_cdnSpeedTest) {
-      for (final e in _tokens) {
-        e?.cancel();
-      }
+      _speedTest.close();
       for (final notifier in _cdnResList) {
         notifier.dispose();
       }
-      _dio.close(force: true);
     }
     super.dispose();
   }
@@ -164,95 +161,19 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
         videoItem.playUrls,
         defaultCDNService: item,
       );
-      await _measureDownloadSpeed(cdnUrl, item.index);
-    } catch (e) {
-      _handleSpeedTestError(e, item.index);
+      final result = await _speedTest.measure(cdnUrl);
+      if (!mounted) return;
+      final speed = (result.bytes / result.microseconds).toStringAsPrecision(3);
+      final host = result.host == item.host ? '' : ' · ${result.host}';
+      _cdnResList[item.index].value = '${speed}MB/s$host';
+    } catch (error) {
+      if (!mounted) return;
+      final code = error is DioException ? error.response?.statusCode : null;
+      _cdnResList[item.index].value = switch (code ?? 0) {
+        >= 400 && < 500 => '此视频可能无法替换为该CDN',
+        _ => error is TimeoutException ? '测速超时' : '测速失败',
+      };
     }
-  }
-
-  late final Dio _dio;
-
-  Future<void> _measureDownloadSpeed(String url, int index) async {
-    const maxSize = 8 * 1024 * 1024;
-    int downloaded = 0;
-
-    final cancelToken = _tokens[index];
-    final start = DateTime.now().microsecondsSinceEpoch;
-    final akamaiHeaders = akamaiSpeedTestHeaders(url);
-
-    void onClose() {
-      cancelToken?.cancel();
-      _tokens[index] = null;
-    }
-
-    await _dio.get(
-      url,
-      cancelToken: cancelToken,
-      options: Options(
-        headers: akamaiHeaders,
-        responseType: ResponseType.bytes,
-      ),
-      onReceiveProgress: (count, total) {
-        if (!mounted) {
-          return;
-        }
-
-        final duration = DateTime.now().microsecondsSinceEpoch - start;
-
-        downloaded = count;
-
-        if (duration > 15000000) {
-          onClose();
-          if (downloaded > 0) {
-            _updateSpeedResult(index, downloaded, duration);
-            downloaded = 0;
-          } else {
-            throw TimeoutException('测速超时');
-          }
-        } else if (downloaded >= maxSize) {
-          onClose();
-          _updateSpeedResult(index, downloaded, duration);
-          downloaded = 0;
-        }
-      },
-    );
-
-    final elapsed = DateTime.now().microsecondsSinceEpoch - start;
-    if (mounted && _cdnResList[index].value == null && downloaded > 0) {
-      _updateSpeedResult(index, downloaded, elapsed < 1 ? 1 : elapsed);
-    }
-    _tokens[index] = null;
-  }
-
-  void _updateSpeedResult(int index, int downloaded, int duration) {
-    final speed = (downloaded / duration).toStringAsPrecision(3);
-    _cdnResList[index].value = '${speed}MB/s';
-  }
-
-  void _handleSpeedTestError(dynamic error, int index) {
-    _tokens
-      ..[index]?.cancel()
-      ..[index] = null;
-    final item = _cdnResList[index];
-    if (item.value != null) return;
-
-    if (kDebugMode) debugPrint('CDN speed test error: $error');
-    if (!mounted) return;
-    String message;
-    if (error is DioException) {
-      final statusCode = error.response?.statusCode;
-      if (statusCode != null && 400 <= statusCode && statusCode < 500) {
-        message = '此视频可能无法替换为该CDN';
-      } else {
-        message = error.toString();
-      }
-    } else {
-      message = error.toString();
-    }
-    if (message.isEmpty) {
-      message = '测速失败';
-    }
-    item.value = message;
   }
 
   @override
@@ -275,7 +196,7 @@ class _CdnSelectDialogState extends State<CdnSelectDialog> {
                   return Text(
                     value ?? '---',
                     style: const TextStyle(fontSize: 13),
-                    maxLines: 1,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   );
                 },

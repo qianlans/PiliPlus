@@ -85,6 +85,7 @@ bool isAnyOriginExpired(
   required String? audioSource,
   required List<String> audioOrigins,
   required bool audioOnly,
+  bool Function(Uri)? allowOrigin,
   DateTime? now,
 }) {
   // The sources are what mpv would have opened without BTR. Everything else
@@ -98,7 +99,8 @@ bool isAnyOriginExpired(
         return uri != null &&
             (uri.isScheme('https') || uri.isScheme('http')) &&
             uri.host.isNotEmpty &&
-            !isUrlExpired(uri, now: now);
+            !isUrlExpired(uri, now: now) &&
+            (allowOrigin?.call(uri) ?? true);
       }).toList();
   bool isAkamai(String url) => Uri.parse(url).host.endsWith('.akamaized.net');
 
@@ -277,7 +279,8 @@ class _Block {
   final int total;
   final Uri origin;
   final double rate;
-  _Block(this.data, this.total, this.origin, this.rate);
+  final String? strongTag;
+  _Block(this.data, this.total, this.origin, this.rate, this.strongTag);
 }
 
 class _Track {
@@ -287,6 +290,14 @@ class _Track {
   int? total;
   int? nextOffset;
   Uri? selected;
+  // Even if an upstream response has the expected length, it can contain
+  // different bytes. Without a strong validator stay on the original URL.
+  String? strongTag;
+  bool mayRead(Uri uri) =>
+      selected == null ||
+      uri == selected ||
+      (strongTag != null && selected!.path == uri.path);
+  int sampleBytes = 0;
   int width = 1;
   int fast = 0;
   int retries = 0;
@@ -307,7 +318,8 @@ class _Track {
   /// ...because all of them answered 403/410.
   bool failedDenied = false;
 
-  bool get expired => urls.every(isUrlExpired);
+  Iterable<Uri> get compatibleUrls => urls.where(mayRead);
+  bool get expired => compatibleUrls.every(isUrlExpired);
   _Track(this.urls, this.bitrate, this.audio);
 }
 
@@ -321,7 +333,7 @@ class BtrSession {
   final String network;
   final double Function() speed;
 
-  /// One connection and no rescue requests, whatever the network claims to be:
+  /// One lane per track and no rescue requests, whatever the network claims to be:
   /// a metered hotspot looks like any other Wi-Fi.
   final bool dataSaver;
 
@@ -438,7 +450,11 @@ class BtrSession {
   void _reportFailure(_Track t) {
     t
       ..failed = true
-      ..failedDenied = t.urls.every(t.denied.contains);
+      ..failedDenied =
+          t.compatibleUrls.any(t.denied.contains) &&
+          t.compatibleUrls.every(
+            (url) => t.denied.contains(url) || isUrlExpired(url),
+          );
     onTerminalFailure?.call(likelyExpired: t.failedDenied || t.expired);
   }
 
@@ -509,6 +525,12 @@ class BtrSession {
   _Score _score(Uri url) =>
       _history.putIfAbsent('$network:${url.host}', _Score.new);
 
+  bool _throttled(Uri uri) => _isFuture(_score(uri).throttledUntil);
+
+  /// Recovery must not route around an explicit refusal or Retry-After.
+  bool canFallbackTo(Uri uri) =>
+      !_throttled(uri) && !_tracks.values.any((t) => t.denied.contains(uri));
+
   bool get isRateLimited => _isFuture(_throttledUntil);
   int get upstreamInFlight => _upstreamInFlight;
   bool get _mayUseExtraRequests =>
@@ -516,7 +538,10 @@ class BtrSession {
 
   void _throttle(Uri url, String? retryAfter) {
     final until = DateTime.now().add(throttleWindow(retryAfter));
-    _score(url).throttledUntil = until;
+    final score = _score(url);
+    if (score.throttledUntil?.isAfter(until) != true) {
+      score.throttledUntil = until;
+    }
     if (_throttledUntil?.isAfter(until) != true) _throttledUntil = until;
     for (final t in _tracks.values) {
       t
@@ -537,9 +562,11 @@ class BtrSession {
       >= 80.0 * _kib => 256 * _kib,
       _ => 128 * _kib,
     };
-    if (t.width == 1) return size;
-    return max(128 * _kib, min(size, min(_mib, 4 * _mib ~/ t.width)));
+    return t.width == 1 ? size : min(size, _mib);
   }
+
+  static final _strongETag = RegExp(r'^"[\x21\x23-\x7e\x80-\xff]+"$');
+  static final _contentRange = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
 
   // Bound the read even if the origin ignores Range. Only complete, correctly
   // positioned blocks may enter the response, including the short last block.
@@ -554,6 +581,10 @@ class BtrSession {
     // waiting for may have to queue here.
     while (_upstreamInFlight >= maxUpstreamInFlight) {
       await attempt.race((_slotFreed ??= Completer<void>()).future);
+    }
+    // A sibling request may have received Retry-After while we queued.
+    if (attempt.cancelled || _throttled(url) || !t.mayRead(url)) {
+      throw const _Cancelled();
     }
     _upstreamInFlight++;
     attempt.begin();
@@ -594,8 +625,9 @@ class BtrSession {
       final response = await attempt.race(
         reply.timeout(const Duration(seconds: 5)),
       );
-      final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$')
-          .firstMatch(response.headers.value('content-range') ?? '');
+      final match = _contentRange.firstMatch(
+        response.headers.value('content-range') ?? '',
+      );
       if (response.statusCode != 206) {
         throw _FetchFailure(
           response.statusCode,
@@ -603,6 +635,12 @@ class BtrSession {
         );
       }
       if (match == null) throw const FormatException();
+      final tag = response.headers.value(HttpHeaders.etagHeader);
+      final strongTag = tag != null && _strongETag.hasMatch(tag) ? tag : null;
+      if (!t.mayRead(url) ||
+          (t.strongTag != null && strongTag != t.strongTag)) {
+        throw const FormatException('incompatible representation');
+      }
       final total = int.parse(match[3]!);
       final last = min(end, total - 1);
       final n = last - start + 1;
@@ -620,7 +658,7 @@ class BtrSession {
       final rate = attempt.rate;
       if (n >= 64 * _kib) _score(url).sample(rate);
       t.denied.remove(url);
-      return _Block(bytes, total, url, rate);
+      return _Block(bytes, total, url, rate, strongTag);
     } catch (error) {
       abandoned = true;
       if (unread case final response?) _discard(response);
@@ -678,12 +716,18 @@ class BtrSession {
     }
 
     // Slow but steady is fine; only silence, or a tarpit, is a failure.
-    void expectData() {
-      idle?.cancel();
-      idle = Timer(
-        const Duration(seconds: 4),
-        () => finish(TimeoutException('no data')),
-      );
+    // Move the deadline on each chunk, not the timer. Fast links deliver
+    // hundreds of chunks without ever needing to reschedule the watchdog.
+    const stall = Duration(seconds: 4);
+    var lastData = attempt.elapsed;
+    void checkProgress() {
+      if (done.isCompleted) return;
+      final remaining = stall - (attempt.elapsed - lastData);
+      if (remaining <= Duration.zero) {
+        finish(TimeoutException('no data'));
+      } else {
+        idle = Timer(remaining, checkProgress);
+      }
     }
 
     body = response.listen(
@@ -694,14 +738,14 @@ class BtrSession {
         }
         bytes.setRange(attempt.received, next, chunk);
         attempt.received = next;
-        expectData();
+        lastData = attempt.elapsed;
       },
       onError: finish,
       onDone: () => finish(
         attempt.received == bytes.length ? null : const FormatException(),
       ),
     );
-    expectData();
+    idle = Timer(stall, checkProgress);
     attempt.onCancel(() => finish(const _Cancelled()));
     return done.future;
   }
@@ -717,6 +761,10 @@ class BtrSession {
     required bool probe,
     required bool Function() isHead,
   }) async {
+    bool unavailable(Uri url) =>
+        _throttled(url) ||
+        !t.mayRead(url) ||
+        isUrlExpired(url, margin: Duration.zero);
     final choices = [...t.urls]
       ..sort((a, b) => _score(b).weight.compareTo(_score(a).weight));
     final preferred = t.selected;
@@ -739,6 +787,9 @@ class BtrSession {
 
     Future<void> next() async {
       if (result.isCompleted) return;
+      // Recheck at dispatch: another lane can put an origin in cooldown
+      // after this list was sorted. A single-origin track must back off too.
+      choices.removeWhere(unavailable);
       if (choices.isEmpty) {
         if (running.isEmpty) finish(null);
         return;
@@ -762,9 +813,9 @@ class BtrSession {
     final delay = Duration(milliseconds: probe ? 650 : 2500);
     void watch(Duration wait) {
       rescue = Timer(wait, () {
-        if (choices.isEmpty) return;
-        if (_mayUseExtraRequests &&
-            isHead() &&
+        choices.removeWhere(unavailable);
+        if (choices.isEmpty || !_mayUseExtraRequests) return;
+        if (isHead() &&
             _upstreamInFlight < maxUpstreamInFlight &&
             !_score(choices.first).cooling &&
             running.length == 1 &&
@@ -797,9 +848,14 @@ class BtrSession {
   }
 
   void _adapt(_Track t, _Block block) {
-    if (t.audio || !_mayUseExtraRequests || block.data.length < 256 * _kib) {
+    if (t.audio || !_mayUseExtraRequests || block.data.length < 128 * _kib) {
       return;
     }
+    // The slowest lane gets 128 KiB pieces. Require two such samples
+    // rather than permanently excluding it from adaptive scheduling.
+    t.sampleBytes += block.data.length;
+    if (t.sampleBytes < 256 * _kib) return;
+    t.sampleBytes = 0;
     final short = _bufferIsShort(t);
     final target = max(t.bitrate, 1000000) * speed() / 8;
     if (block.rate * t.width < target * 1.5) {
@@ -877,25 +933,29 @@ class BtrSession {
     bool partial,
     _CancelToken cancel,
   ) async {
-    final block = await _read(
-      track,
-      start,
-      min(stop, start + _pieceSize(track, initial: true) - 1),
-      cancel,
-      probe: true,
-      isHead: () => true,
-    );
-    if (block == null) {
-      out.statusCode = 502;
-      if (!cancel.cancelled) _reportFailure(track);
-      return;
+    if (track.total == null) {
+      // A one-byte Range carries the total in Content-Range. Never turn
+      // another metadata lookup into a 64 KiB rescue or throughput sample.
+      final block = await _read(
+        track,
+        start,
+        start,
+        cancel,
+        probe: true,
+        isHead: () => false,
+      );
+      if (block == null) {
+        out.statusCode = 502;
+        if (!cancel.cancelled) _reportFailure(track);
+        return;
+      }
+      track.total = block.total;
     }
-    track.total = block.total;
     out.statusCode = partial ? 206 : 200;
     _headers(
       track,
       start,
-      min(stop, block.total - 1),
+      min(stop, track.total! - 1),
       partial: partial,
     ).forEach(out.headers.set);
   }
@@ -982,8 +1042,10 @@ class BtrSession {
         if (changed && track.selected != null) {
           track
             ..width = 1
+            ..sampleBytes = 0
             ..fast = 0;
         }
+        if (track.selected == null) track.strongTag = block.strongTag;
         track.selected = block.origin;
         if (block.data.length >= 64 * _kib) track.lastRate = block.rate;
         final previous = track.width;

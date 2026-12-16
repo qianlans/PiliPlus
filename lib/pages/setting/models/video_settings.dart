@@ -82,8 +82,8 @@ List<SettingsModel> get videoSettings => [
     onChanged: (value) => VideoUtils.disableAudioCDN = value,
   ),
   const SwitchModel(
-    title: 'BTR 省流模式（仅单路）',
-    subtitle: '强制单连接且禁用救援请求，适合 MiFi 热点或计费 Wi-Fi',
+    title: 'BTR 省流模式（每轨单路）',
+    subtitle: '音视频各自单路，且禁用竞速请求，适合 MiFi 热点或计费 Wi-Fi',
     leading: Icon(Icons.data_saver_on_outlined),
     setKey: SettingBoxKey.btrDataSaver,
     defaultVal: false,

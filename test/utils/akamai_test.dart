@@ -15,6 +15,9 @@ void main() {
       'https://evil.example/?url=https://$host/path',
       'https://evil.example$host/path',
       'http://$host/',
+      'https://$host:8443/path',
+      'https://user@$host/path',
+      'https://$host/path#fragment',
       '',
       'not a url',
     ]) {
@@ -54,4 +57,67 @@ void main() {
       expect(useBoundedRanges(bad, '', audioOnly: false), isFalse);
     }
   });
+  test('routes only the Akamai track when native options cannot apply', () {
+    expect(
+      akamaiProxyTracks(url, url, audioOnly: false, nativeBoundedRanges: false),
+      (video: true, audio: true),
+    );
+    expect(
+      akamaiProxyTracks(
+        url,
+        other,
+        audioOnly: false,
+        nativeBoundedRanges: true,
+      ),
+      (video: true, audio: false),
+    );
+    expect(
+      akamaiProxyTracks(
+        url,
+        other,
+        audioOnly: true,
+        nativeBoundedRanges: false,
+      ),
+      (video: false, audio: false),
+    );
+  });
+
+  test(
+    'does not set the native option on iOS or mixed proxy/direct tracks',
+    () {
+      expect(
+        useNativeBoundedRanges(
+          url,
+          url,
+          audioOnly: false,
+          nativeBoundedRanges: false,
+          videoProxied: true,
+          audioProxied: true,
+        ),
+        isFalse,
+      );
+      expect(
+        useNativeBoundedRanges(
+          url,
+          other,
+          audioOnly: false,
+          nativeBoundedRanges: true,
+          videoProxied: true,
+          audioProxied: false,
+        ),
+        isFalse,
+      );
+      expect(
+        useNativeBoundedRanges(
+          other,
+          other,
+          audioOnly: false,
+          nativeBoundedRanges: true,
+          videoProxied: true,
+          audioProxied: true,
+        ),
+        isTrue,
+      );
+    },
+  );
 }

@@ -76,8 +76,11 @@ import 'package:window_manager/window_manager.dart';
 typedef PlayCallback = Future<void>? Function();
 typedef PlayOwner = ({String tag, Type? type});
 
+enum PlaybackOpenResult { opened, failed, superseded }
+
 class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Player? _videoPlayerController;
+  Future<Player?>? _playerInitializing;
   VideoController? _videoController;
 
   static PlPlayerController? _instance;
@@ -709,7 +712,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool get isFileSource => dataSource is FileSource;
 
   // 初始化资源
-  Future<void> setDataSource(
+  Future<PlaybackOpenResult> setDataSource(
     DataSource dataSource, {
     bool isLive = false,
     bool autoplay = true,
@@ -737,8 +740,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // 重新获取播放地址并从当前进度续播
     Future<bool> Function()? onRefreshPlayUrl,
   }) async {
+    // A NetworkSource is created for every open, including a quality change
+    // within the same video. Never publish a previous open's result over it.
+    bool current() => identical(this.dataSource, dataSource);
     try {
       _processing = true;
+      this.dataSource = dataSource;
+      _refreshingPlayUrl = null;
+      _btr?.close();
+      _btr = null;
       this.isLive = isLive;
       _onInit = onInit;
       _onRefreshPlayUrl = onRefreshPlayUrl;
@@ -747,7 +757,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _videoType = videoType ?? VideoType.ugc;
       this.width = width;
       this.height = height;
-      this.dataSource = dataSource;
       _autoPlay = autoplay;
       // 初始化数据加载状态
       dataStatus.value = DataStatus.loading;
@@ -769,18 +778,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         await pause(notify: false);
       }
 
-      if (_playerCount == 0) {
-        return;
-      }
+      if (_playerCount == 0 || !current()) return .superseded;
       // 配置Player 音轨、字幕等等
       await _createVideoController(dataSource, seekTo, volume, rotate);
+      if (!current()) return .superseded;
 
       if (_playerCount == 0) {
         _removeListeners();
         _videoPlayerController?.dispose();
         _videoPlayerController = null;
         _videoController = null;
-        return;
+        return .superseded;
       }
 
       updateDuration(duration ?? _videoPlayerController!.state.duration);
@@ -793,15 +801,19 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
 
       await _initializePlayer();
+      if (_playerCount == 0 || !current()) return .superseded;
       onInit?.call();
+      return .opened;
     } catch (err, stackTrace) {
+      if (_playerCount == 0 || !current()) return .superseded;
       dataStatus.value = DataStatus.error;
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
         debugPrint('plPlayer err:  $err');
       }
+      return .failed;
     } finally {
-      _processing = false;
+      if (current()) _processing = false;
     }
   }
 
@@ -857,6 +869,23 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
+  // Multiple quality/source changes can arrive before native setup finishes.
+  Future<Player?> _ensurePlayer() =>
+      _playerInitializing ??= _createSharedPlayer().whenComplete(() {
+        _playerInitializing = null;
+      });
+
+  Future<Player?> _createSharedPlayer() async {
+    final player = await _initPlayer();
+    if (_playerCount == 0) {
+      _removeListeners();
+      player.dispose();
+      _videoController = null;
+      return null;
+    }
+    return _videoPlayerController = player;
+  }
+
   Future<Player> _initPlayer() async {
     assert(_videoPlayerController == null);
     final opt = {
@@ -875,33 +904,43 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ),
     );
 
-    // >100% 的音量走 af 增益+限幅，避免直接放大 mpv volume 导致削波
-    await setVolumeCapped(
-      player,
-      PlatformUtils.isMobile ? Pref.playerVolume / 100 : volume.value,
-    );
+    try {
+      // >100% 的音量走 af 增益+限幅，避免直接放大 mpv volume 导致削波
+      await setVolumeCapped(
+        player,
+        PlatformUtils.isMobile ? Pref.playerVolume / 100 : volume.value,
+      );
 
-    assert(_videoController == null);
+      assert(_videoController == null);
 
-    _videoController = await VideoController.create(
-      player,
-      configuration: VideoControllerConfiguration(
-        enableHardwareAcceleration: hwdec != null,
-        androidAttachSurfaceAfterVideoParameters: false,
-        hwdec: hwdec,
-      ),
-    );
+      _videoController = await VideoController.create(
+        player,
+        configuration: VideoControllerConfiguration(
+          enableHardwareAcceleration: hwdec != null,
+          androidAttachSurfaceAfterVideoParameters: false,
+          hwdec: hwdec,
+        ),
+      );
 
-    if (Platform.isAndroid) {
-      // Avoid sizing the surface using mpv's idle window between media loads.
-      player.setProperty('force-window', 'no');
+      if (Platform.isAndroid) {
+        // Avoid sizing the surface using mpv's idle window between media loads.
+        player.setProperty('force-window', 'no');
+      }
+
+      player.setMediaHeader(
+        userAgent: BrowserUa.pc,
+        referer: HttpString.baseUrl,
+      );
+
+      _startListeners(player);
+
+      return player;
+    } catch (_) {
+      _removeListeners();
+      _videoController = null;
+      await player.dispose();
+      rethrow;
     }
-
-    player.setMediaHeader(userAgent: BrowserUa.pc, referer: HttpString.baseUrl);
-
-    _startListeners(player);
-
-    return player;
   }
 
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
@@ -925,21 +964,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _heartDuration = 0;
     danmakuController?.clear();
 
-    var player = _videoPlayerController;
-
-    if (player == null) {
-      player = await _initPlayer();
-      if (_playerCount == 0) {
-        _removeListeners();
-        player.dispose();
-        player = null;
-        _videoController = null;
-        return;
-      }
-      _videoPlayerController = player;
-      if (isAnim && superResolutionType.value != .disable) {
-        await setShader();
-      }
+    final needsPlayer = _videoPlayerController == null;
+    final player = _videoPlayerController ?? await _ensurePlayer();
+    if (player == null ||
+        _playerCount == 0 ||
+        !identical(this.dataSource, dataSource)) {
+      return;
+    }
+    if (needsPlayer && isAnim && superResolutionType.value != .disable) {
+      await setShader();
     }
 
     final Map<String, String> extras = {
@@ -952,28 +985,48 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       'video-rotate': ?rotate?.toString(),
     };
 
-    _btr?.close();
-    _btr = null;
+    if (!identical(this.dataSource, dataSource) || _playerCount == 0) return;
     String video = dataSource.videoSource;
     String? selectedAudio = dataSource.audioSource;
-    if (!isLive &&
-        dataSource is NetworkSource &&
-        dataSource.videoOrigins.isNotEmpty) {
-      final videos = signedMirrors(dataSource.videoOrigins);
+    if (!isLive && dataSource is NetworkSource) {
+      final adaptive = dataSource.videoOrigins.isNotEmpty;
+      final legacy = akamaiProxyTracks(
+        dataSource.videoSource,
+        dataSource.audioSource,
+        audioOnly: onlyPlayAudio.value,
+        nativeBoundedRanges: Platform.isAndroid,
+      );
+      final audioOnly =
+          onlyPlayAudio.value && selectedAudio?.isNotEmpty == true;
+      final videos = audioOnly
+          ? <Uri>[]
+          : signedMirrors(dataSource.videoOrigins);
       final audios = signedMirrors(dataSource.audioOrigins);
+      if (videos.isEmpty && legacy.video) {
+        videos.add(Uri.parse(dataSource.videoSource));
+      }
+      if (audios.isEmpty && legacy.audio) {
+        audios.add(Uri.parse(dataSource.audioSource!));
+      }
       if (videos.isNotEmpty || audios.isNotEmpty) {
         try {
-          final links = await Connectivity().checkConnectivity();
-          final session = await BtrSession.start(
+          final links = adaptive
+              ? await Connectivity().checkConnectivity()
+              : const <ConnectivityResult>[];
+          late final BtrSession session;
+          session = await BtrSession.start(
             network: links.contains(ConnectivityResult.wifi)
                 ? 'wifi'
                 : 'mobile',
             speed: () => playbackSpeed,
-            dataSaver: Pref.btrDataSaver,
+            dataSaver: !adaptive || Pref.btrDataSaver,
             bufferAheadSeconds: _bufferAheadSeconds,
             onTerminalFailure: ({required likelyExpired}) {
               // Once a file is open mpv reports no error, it just runs dry.
-              if (likelyExpired || isBuffering.value) _recoverBtr();
+              if (identical(_btr, session) &&
+                  (likelyExpired || isBuffering.value)) {
+                _recoverBtr();
+              }
             },
             userAgent: BrowserUa.pc,
             log: (event) {
@@ -996,6 +1049,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             selectedAudio = session.register(audios, bitrate: 0, audio: true);
           }
         } catch (_) {
+          if (_playerCount == 0 || !identical(this.dataSource, dataSource)) {
+            return;
+          }
           _btr?.close();
           _btr = null;
           video = dataSource.videoSource;
@@ -1004,19 +1060,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
     }
 
-    // Keep the signed URLs intact. Open-ended ranges can return HTTP 403.
-    if (!isLive &&
-        dataSource is NetworkSource &&
-        (_btr != null ||
-            useBoundedRanges(
-              dataSource.videoSource,
-              dataSource.audioSource,
-              audioOnly: onlyPlayAudio.value,
-            ))) {
-      _setBoundedRanges(extras, true);
-      if (_btr == null && const bool.fromEnvironment('BTR_DIAG_LOG')) {
-        print('PiliPlus Akamai VOD request_size=4194304');
-      }
+    // Native range size applies to the whole mpv EDL. Legacy native builds
+    // and mixed tracks are instead handled per track in the Dart proxy.
+    if (!isLive && dataSource is NetworkSource) {
+      _setBoundedRanges(extras, _useNativeBoundedRanges(dataSource, _btr));
     }
 
     if (selectedAudio case final audio? when (audio.isNotEmpty)) {
@@ -1025,14 +1072,27 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     assert(!isLive || seekTo == null);
-    await player.open(
-      Media(
-        video,
-        start: seekTo,
-        extras: extras.isEmpty ? null : extras,
-      ),
+    Future<void> open(String url) => player.open(
+      Media(url, start: seekTo, extras: extras.isEmpty ? null : extras),
       play: false,
     );
+
+    try {
+      await open(video);
+    } catch (_) {
+      // A refresh replaces the old session. If opening the new proxy throws,
+      // try the fresh signed tracks once, not the previous media's URLs.
+      final session = _btr;
+      if (_playerCount == 0 ||
+          !identical(this.dataSource, dataSource) ||
+          session == null) {
+        rethrow;
+      }
+      final fallback = _takeDirectFallback(session);
+      if (fallback == null) rethrow;
+      _setBoundedRanges(extras, Platform.isAndroid && fallback.boundedRanges);
+      await open(_joinTracks(fallback.video, fallback.audio));
+    }
   }
 
   String _joinTracks(String video, String? audio) {
@@ -1047,6 +1107,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         // '!delay_open,media_type=audio;'
         '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio');
   }
+
+  bool _useNativeBoundedRanges(DataSource source, BtrSession? proxy) =>
+      useNativeBoundedRanges(
+        source.videoSource,
+        source.audioSource,
+        audioOnly: onlyPlayAudio.value,
+        nativeBoundedRanges: Platform.isAndroid,
+        videoProxied: proxy?.urlFor(audio: false) != null,
+        audioProxied: proxy?.urlFor(audio: true) != null,
+      );
 
   static void _setBoundedRanges(Map<String, String> extras, bool bounded) {
     final options = [
@@ -1082,6 +1152,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final player = _videoPlayerController;
     final media = player?.current.lastOrNull;
     if (player == null || media == null) return false;
+    final source = dataSource;
     final extras = {...?media.extras};
     _setBoundedRanges(extras, boundedRanges);
     final start = _startPosition = resumePosition;
@@ -1093,34 +1164,46 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ),
       play: playerStatus.isPlaying,
     );
+    if (_playerCount == 0 || !identical(source, dataSource)) return false;
     // Restores the subtitle.
-    if (_playerCount != 0) _onInit?.call();
+    _onInit?.call();
     return true;
   }
 
   Future<bool> _reopenBtr(BtrSession btr) => _reopen(
     btr.urlFor(audio: false) ?? dataSource.videoSource,
     btr.urlFor(audio: true) ?? dataSource.audioSource,
-    boundedRanges: true,
+    boundedRanges: _useNativeBoundedRanges(dataSource, btr),
   );
 
-  Future<bool> _openDirectFallback(BtrSession btr) async {
+  ({String video, String? audio, bool boundedRanges})? _takeDirectFallback(
+    BtrSession btr,
+  ) {
     final source = dataSource;
-    if (source is! NetworkSource) return false;
+    if (source is! NetworkSource || !identical(_btr, btr)) return null;
     final fallback = selectDirectFallback(
       videoSource: source.videoSource,
       videoOrigins: source.videoOrigins,
       audioSource: source.audioSource,
       audioOrigins: source.audioOrigins,
       audioOnly: onlyPlayAudio.value,
+      allowOrigin: (url) =>
+          btr.canFallbackTo(url) &&
+          (Platform.isAndroid || !isAkamaiUrl(url.toString())),
     );
-    if (fallback == null || !_btrQuota.tryFallback()) return false;
-    btr.close();
+    if (fallback == null || !_btrQuota.tryFallback()) return null;
     _btr = null;
+    btr.close();
+    return fallback;
+  }
+
+  Future<bool> _openDirectFallback(BtrSession btr) async {
+    final fallback = _takeDirectFallback(btr);
+    if (fallback == null) return false;
     return _reopen(
       fallback.video,
       fallback.audio,
-      boundedRanges: fallback.boundedRanges,
+      boundedRanges: Platform.isAndroid && fallback.boundedRanges,
     );
   }
 
@@ -1129,12 +1212,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_refreshingPlayUrl case final running?) return running;
     final refresh = _onRefreshPlayUrl;
     if (refresh == null || !_btrQuota.tryRefresh()) return Future.value(false);
+    final source = dataSource;
     return _refreshingPlayUrl = refresh()
         .catchError((Object e) {
           if (kDebugMode) debugPrint('refresh play url: $e');
           return false;
         })
-        .whenComplete(() => _refreshingPlayUrl = null);
+        .whenComplete(() {
+          if (identical(dataSource, source)) _refreshingPlayUrl = null;
+        });
   }
 
   static bool _isBtrOpenError(String event) =>
@@ -1148,16 +1234,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _btrFailedAgain = true;
       return true;
     }
+    final btr = _btr;
+    if (btr == null) return false;
+    bool replaced() => _playerCount == 0 || !identical(_btr, btr);
     _btrRecovering = true;
     try {
       // Do not reopen a player which is just being set up.
       for (int i = 0; _processing && i < 50; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
-      final btr = _btr;
-      if (btr == null) return false;
-      bool replaced() => _playerCount == 0 || !identical(_btr, btr);
-
+      if (replaced()) return true;
       if (!await btr.probeAlive()) {
         await btr.revive();
         if (replaced()) return true;
@@ -1257,10 +1343,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   void _startWakeLockTimer() {
     _wakeLockTimer?.cancel();
-    _wakeLockTimer = Timer(
-      const Duration(milliseconds: 500),
-      _stopWakeLock,
-    );
+    _wakeLockTimer = Timer(const Duration(milliseconds: 500), _stopWakeLock);
   }
 
   void _stopWakeLockTimer() {
@@ -1367,6 +1450,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       stream.buffering.listen((bool buffering) {
         isBuffering.value = buffering;
         if (!playerStatus.isCompleted) {
+          // The last prefetch can fail while playback still has several
+          // seconds buffered. mpv need not emit another open error later.
+          if (buffering && (_btr?.hasTerminalFailure ?? false)) {
+            _recoverBtr();
+          }
           _stopWakeLockTimer();
           _updatePlaybackState();
         }
@@ -1395,10 +1483,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
           return;
         }
+        final source = dataSource;
         final isBtrOpenError = _isBtrOpenError(event);
         if (_btr != null &&
-            (isBtrOpenError ||
-                event.startsWith('tcp: ffurl_read returned ')) &&
+            (isBtrOpenError || event.startsWith('tcp: ffurl_read returned ')) &&
             await _recoverBtr()) {
           return;
         }
@@ -1418,6 +1506,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               // if (kDebugMode) {
               //   debugPrint("_buffered.value: ${_buffered.value}");
               // }
+              if (_playerCount == 0 || !identical(source, dataSource)) return;
               if (isBuffering.value && buffered.value == 0) {
                 SmartDialog.showToast(
                   '视频链接打开失败，重试中',
@@ -1699,9 +1788,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onForwardBackward(Duration duration) {
-    seekTo(
-      duration.clamp(Duration.zero, videoPlayerController!.state.duration),
-    ).whenComplete(play);
+    seekTo(duration.clamp(Duration.zero, videoPlayerController!.state.duration))
+        .whenComplete(play);
   }
 
   void doubleTapFuc(DoubleTapType type) {

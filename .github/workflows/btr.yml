@@ -1,0 +1,145 @@
+name: BTR · Android + iOS
+
+on:
+  push:
+    branches: [ci/btr-dual-release]
+    tags: ['*.*.*-btr.*']
+  workflow_dispatch:
+
+# Only a protected stable tag may prepare a draft. Branch and manual runs
+# always create test artifacts, without credentials or write access.
+permissions:
+  contents: read
+concurrency:
+  group: btr-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  build:
+    if: github.repository == 'qianlans/PiliPlus'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-latest
+          - platform: ios
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check release metadata and generate Dart defines
+        run: |
+          python3 -m unittest discover -s .github/btr
+          python3 .github/btr/package.py prepare
+      - if: matrix.platform == 'android'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: zulu
+          java-version: '17'
+      - name: Ensure the target Android SDK is installed
+        if: matrix.platform == 'android'
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ||
+                ! -x "$ANDROID_HOME/build-tools/37.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37' 'build-tools;37.0.0'
+          fi
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version-file: pubspec.yaml
+          channel: stable
+          cache: false
+      - name: Apply upstream Flutter, Material and platform patches
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./lib/scripts/patch.ps1 ${{ matrix.platform }}
+      - name: Linux native test dependencies
+        if: matrix.platform == 'android'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libx11-dev libxi-dev
+      - name: Run targeted BTR regressions
+        if: matrix.platform == 'android'
+        run: |
+          flutter test --no-pub --concurrency=1 \
+            test/utils/akamai_test.dart test/utils/btr*_test.dart \
+            test/utils/cdn_speed_test_range_test.dart
+      - name: Build and inspect ${{ matrix.platform }}
+        shell: bash
+        run: bash .github/btr/build.sh ${{ matrix.platform }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: btr-${{ matrix.platform }}-test-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: btr-*-test-${{ github.sha }}
+          merge-multiple: true
+          path: dist
+      - name: Verify the pair and create candidate checksums
+        run: |
+          python3 .github/btr/package.py collect
+          echo 'Test APK uses a temporary debug key. Do NOT uninstall your signed BTR app to install it. IPA needs local signing.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: btr-candidate-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  draft:
+    needs: verify
+    if: >-
+      github.repository == 'qianlans/PiliPlus' && github.event_name == 'push' &&
+      github.ref_type == 'tag' && github.ref_protected
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: btr-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: btr-candidate-${{ github.sha }}
+          path: dist
+      - name: Check protected tag and candidate before accessing the key
+        run: |
+          python3 .github/btr/package.py prepare
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+      - name: Replace test signature, require the original BTR certificate
+        env:
+          SIGN_KEYSTORE_BASE64: ${{ secrets.SIGN_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: bash .github/btr/build.sh sign
+      - name: Stage one draft; operator must review both binaries and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/btr/package.py release
+          gh release create "$BTR_TAG" --draft --verify-tag --title "$BTR_TAG" \
+            --notes "Unofficial PiliPlus BTR (GPL-3.0). Source: $GITHUB_SHA. Android arm64, iOS for AltStore Classic. Report issues to qianlans/PiliPlus." \
+            dist/*.apk dist/*.ipa dist/altstore.json dist/provenance.json dist/SHA256SUMS.txt

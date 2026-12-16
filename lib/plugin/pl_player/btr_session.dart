@@ -78,16 +78,20 @@ bool isAnyOriginExpired(
 ///
 /// Akamai rejects open-ended ranges and mpv applies its request size to both
 /// tracks, so a single Akamai track requires [boundedRanges] for the pair.
-/// Returns null if a needed track has no usable URL left.
+/// If the native player has no bounded request support (e.g. iOS), exclude
+/// Akamai entirely. Returns null if a needed track has no usable URL left.
 ({String video, String? audio, bool boundedRanges})? selectDirectFallback({
   required String videoSource,
   required List<String> videoOrigins,
   required String? audioSource,
   required List<String> audioOrigins,
   required bool audioOnly,
+  bool nativeBoundedRanges = true,
   bool Function(Uri)? allowOrigin,
   DateTime? now,
 }) {
+  bool isAkamai(Uri uri) => uri.host.endsWith('.akamaized.net');
+
   // The sources are what mpv would have opened without BTR. Everything else
   // has to pass the same host check as for BTR.
   List<String> usable(String source, List<String> origins) =>
@@ -99,14 +103,14 @@ bool isAnyOriginExpired(
         return uri != null &&
             (uri.isScheme('https') || uri.isScheme('http')) &&
             uri.host.isNotEmpty &&
+            (nativeBoundedRanges || !isAkamai(uri)) &&
             !isUrlExpired(uri, now: now) &&
             (allowOrigin?.call(uri) ?? true);
       }).toList();
-  bool isAkamai(String url) => Uri.parse(url).host.endsWith('.akamaized.net');
 
   String? pick(List<String> urls, {required bool akamai}) {
     for (final url in urls) {
-      if (isAkamai(url) == akamai) return url;
+      if (isAkamai(Uri.parse(url)) == akamai) return url;
     }
     return null;
   }
@@ -115,7 +119,11 @@ bool isAnyOriginExpired(
   if (audioSource == null || audioSource.isEmpty) {
     if (videos.isEmpty) return null;
     final video = pick(videos, akamai: false) ?? videos.first;
-    return (video: video, audio: null, boundedRanges: isAkamai(video));
+    return (
+      video: video,
+      audio: null,
+      boundedRanges: isAkamai(Uri.parse(video)),
+    );
   }
   final audios = usable(audioSource, audioOrigins);
   if (audios.isEmpty) return null;
@@ -125,7 +133,7 @@ bool isAnyOriginExpired(
     return (
       video: videos.firstOrNull ?? videoSource,
       audio: audio,
-      boundedRanges: isAkamai(audio),
+      boundedRanges: isAkamai(Uri.parse(audio)),
     );
   }
   if (videos.isEmpty) return null;

@@ -988,6 +988,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (!identical(this.dataSource, dataSource) || _playerCount == 0) return;
     String video = dataSource.videoSource;
     String? selectedAudio = dataSource.audioSource;
+    bool? startupBounded;
     if (!isLive && dataSource is NetworkSource) {
       final adaptive = dataSource.videoOrigins.isNotEmpty;
       final legacy = akamaiProxyTracks(
@@ -1010,8 +1011,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       if (videos.isNotEmpty || audios.isNotEmpty) {
         try {
+          // Missing connectivity hints must not disable bounded playback.
           final links = adaptive
-              ? await Connectivity().checkConnectivity()
+              ? await Connectivity().checkConnectivity().catchError(
+                  (Object _) => const <ConnectivityResult>[],
+                )
               : const <ConnectivityResult>[];
           late final BtrSession session;
           session = await BtrSession.start(
@@ -1034,7 +1038,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               if (const bool.fromEnvironment('BTR_DIAG_LOG')) print(event);
             },
           );
-          if (_playerCount == 0 || this.dataSource != dataSource) {
+          if (_playerCount == 0 || !identical(this.dataSource, dataSource)) {
             session.close();
             return;
           }
@@ -1055,8 +1059,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
           _btr?.close();
           _btr = null;
-          video = dataSource.videoSource;
-          selectedAudio = dataSource.audioSource;
+          // A bind/registration failure must not send open-ended requests
+          // to Akamai on clients without native range support.
+          final fallback = _takeDirectFallback(null);
+          if (fallback == null) rethrow;
+          video = fallback.video;
+          selectedAudio = fallback.audio;
+          startupBounded = fallback.boundedRanges;
         }
       }
     }
@@ -1064,7 +1073,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     // Native range size applies to the whole mpv EDL. Legacy native builds
     // and mixed tracks are instead handled per track in the Dart proxy.
     if (!isLive && dataSource is NetworkSource) {
-      _setBoundedRanges(extras, _useNativeBoundedRanges(dataSource, _btr));
+      _setBoundedRanges(
+        extras,
+        startupBounded ?? _useNativeBoundedRanges(dataSource, _btr),
+      );
     }
 
     if (selectedAudio case final audio? when (audio.isNotEmpty)) {
@@ -1177,8 +1189,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     boundedRanges: _useNativeBoundedRanges(dataSource, btr),
   );
 
+  /// A null session means setup failed before the first player open, not
+  /// an extra recovery attempt for an already active stream.
   ({String video, String? audio, bool boundedRanges})? _takeDirectFallback(
-    BtrSession btr,
+    BtrSession? btr,
   ) {
     final source = dataSource;
     if (source is! NetworkSource || !identical(_btr, btr)) return null;
@@ -1188,10 +1202,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       audioSource: source.audioSource,
       audioOrigins: source.audioOrigins,
       audioOnly: onlyPlayAudio.value,
-      allowOrigin: (url) =>
-          btr.canFallbackTo(url) &&
-          (Platform.isAndroid || !isAkamaiUrl(url.toString())),
+      nativeBoundedRanges: Platform.isAndroid,
+      allowOrigin: btr?.canFallbackTo,
     );
+    if (btr == null) return fallback;
     if (fallback == null || !_btrQuota.tryFallback()) return null;
     _btr = null;
     btr.close();

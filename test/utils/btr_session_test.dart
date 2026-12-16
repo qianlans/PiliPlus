@@ -59,11 +59,13 @@ void main() {
     String network = 'wifi',
     double Function()? speed,
     bool dataSaver = false,
+    bool publishSummary = true,
     double Function()? bufferAheadSeconds,
   }) => BtrSession.start(
     network: network,
     speed: speed ?? () => 1,
     dataSaver: dataSaver,
+    publishSummary: publishSummary,
     bufferAheadSeconds: bufferAheadSeconds,
     userAgent: 'test',
     log: logs.add,
@@ -122,6 +124,16 @@ void main() {
           out.statusCode = 403;
           return;
         }
+        if (path.startsWith('returnA') &&
+            start >= 64 * kib &&
+            start < 128 * kib) {
+          out.statusCode = 500;
+          return;
+        }
+        if (path == 'returnB' && start >= 128 * kib) {
+          out.statusCode = 500;
+          return;
+        }
         if (path == '429' || path == '412' || (path == 'busy' && start > mib)) {
           out.statusCode = path == '412' ? 412 : 429;
           rateLimit.forEach(out.headers.set);
@@ -143,18 +155,24 @@ void main() {
         out.statusCode = 206;
         if (path != 'noTag' && path != 'untagged') {
           out.headers.set('etag', switch (path) {
-            'other' => '"other"',
+            'ali' => '"BDFA320587A870B6ED2AC57BC33379DF"',
+            'cos' => '"bdfa320587a870b6ed2ac57bc33379df"',
+            'hw' => '"2e33eb5f5fffca7f16ca2825a80814c2-3"',
+            'changesTag' => start == 0 ? '"old"' : '"new"',
+            'returnB' => '"B"',
+            'returnAMutated' when start >= 128 * kib => '"mutated"',
             'weak' => 'W/"media"',
             _ => '"media"',
           });
         }
         out.headers.set(
           'content-range',
-          'bytes ${path == "wrong" ? start + 1 : start}-$end/$length',
+          'bytes ${path == "wrong" ? start + 1 : start}-$end/'
+              '${path == "wrongTotal" ? length + 1 : length}',
         );
         final bytes = Uint8List(end - start + 1);
         for (int i = 0; i < bytes.length; i++) {
-          bytes[i] = (start + i + (path == 'other' ? 1 : 0)) % 251;
+          bytes[i] = (start + i) % 251;
         }
         out.contentLength = bytes.length;
         // "rate192" sends 192 KiB/s. "sag" is fast at first, then 100 KiB/s.
@@ -360,26 +378,78 @@ void main() {
     expect(paths, containsAllInOrder(['late', 'late', 'ok']));
   });
   for (final (first, next) in [
-    ('late', 'other'),
+    ('late', 'ali'),
+    ('late', 'cos'),
+    ('late', 'hw'),
     ('late', 'weak'),
     ('late', 'untagged'),
     ('noTag', 'ok'),
   ]) {
-    test('does not splice unverifiable mirrors: $first -> $next', () async {
-      final url = register([first, '@$next']);
-      await verify(url, 0, 64 * kib - 1);
-      final second = await get(url, 'bytes=65536-196607');
-      expect(second.statusCode, 502);
-      await second.drain<void>();
-      expect(session.hasTerminalFailure, isTrue);
-      if (first == 'noTag') {
-        expect(paths, isNot(contains(next)));
-        expect(session.sawAuthOrExpiryFailure, isTrue);
-      } else {
-        expect(session.sawAuthOrExpiryFailure, isFalse);
-      }
+    test('signed peers can differ in ETag: $first -> $next', () async {
+      await verify(register([first, '@$next']), 0, 256 * kib - 1);
+      expect(paths, containsAllInOrder([first, first, next]));
+      expect(session.hasTerminalFailure, isFalse);
     });
   }
+
+  test('compatible path cannot hide an incompatible total', () async {
+    final url = register(['late', '@wrongTotal']);
+    await verify(url, 0, 64 * kib - 1);
+    final second = await get(url, 'bytes=65536-196607');
+    expect(second.statusCode, 502);
+    await second.drain<void>();
+    expect(paths, contains('wrongTotal'));
+  });
+
+  test(
+    'a changed strong ETag on one origin rejects that origin only',
+    () async {
+      final url = register(['changesTag', '@ali']);
+      await verify(url, 0, 256 * kib - 1);
+      expect(paths, containsAllInOrder(['changesTag', 'changesTag', 'ali']));
+    },
+  );
+
+  test('single-origin fallback does not publish adaptive status', () async {
+    await verify(register(['ok']), 0, 64 * kib - 1);
+    final previous = BtrSession.summary;
+    expect(previous, contains('127.0.0.1'));
+    final fallback = await open(publishSummary: false);
+    addTearDown(fallback.close);
+    final url = fallback.register(
+      [origin('@ok')],
+      bitrate: 800000,
+      audio: false,
+    );
+    await verify(url, 0, 64 * kib - 1);
+    expect(BtrSession.summary, previous);
+  });
+  for (final mutated in [false, true]) {
+    test('A→B→A keeps A validator (mutated: $mutated)', () async {
+      final source = mutated ? 'returnAMutated' : 'returnA';
+      final url = register([source, '@returnB']);
+      await verify(url, 0, 64 * kib - 1);
+      await verify(url, 64 * kib, 128 * kib - 1);
+      if (mutated) {
+        final reply = await get(url, 'bytes=${128 * kib}-${192 * kib - 1}');
+        expect(reply.statusCode, 502);
+        await reply.drain<void>();
+      } else {
+        await verify(url, 128 * kib, 192 * kib - 1);
+      }
+      expect(paths, containsAllInOrder([source, 'returnB', source]));
+    });
+  }
+
+  test('same host and path keep the validator across signature URLs', () async {
+    final url = register(['late', 'ali']);
+    await verify(url, 0, 64 * kib - 1);
+    final second = await get(url, 'bytes=65536-196607');
+    expect(second.statusCode, 502);
+    await second.drain<void>();
+    expect(paths, contains('ali'));
+  });
+
   test('a matching ETag alone does not identify another path', () async {
     final url = session.register(
       [origin('late'), origin('@ok').replace(path: '/another.m4s')],

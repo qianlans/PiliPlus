@@ -1020,6 +1020,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                 : 'mobile',
             speed: () => playbackSpeed,
             dataSaver: !adaptive || Pref.btrDataSaver,
+            publishSummary: adaptive,
             bufferAheadSeconds: _bufferAheadSeconds,
             onTerminalFailure: ({required likelyExpired}) {
               // Once a file is open mpv reports no error, it just runs dry.

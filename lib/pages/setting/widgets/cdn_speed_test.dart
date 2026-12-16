@@ -23,6 +23,16 @@ class CdnSpeedTest {
     _pending.add(token);
     final clock = Stopwatch()..start();
     var bytes = 0;
+    final done = Completer<void>();
+    StreamSubscription<List<int>>? subscription;
+
+    void fail(Object error, [StackTrace? stack]) {
+      if (!done.isCompleted) done.completeError(error, stack);
+    }
+
+    void finish() {
+      if (!done.isCompleted) done.complete();
+    }
 
     Future<void> read() async {
       final response = await _dio.get<ResponseBody>(
@@ -38,23 +48,34 @@ class CdnSpeedTest {
       }
       // Other CDNs may ignore Range. Count the same sample size everywhere
       // without buffering or decoding the media as text.
-      await for (final chunk in response.data!.stream) {
-        bytes += chunk.length;
-        if (bytes >= akamaiRequestSize) {
-          bytes = akamaiRequestSize;
-          break;
-        }
-      }
+      subscription = response.data!.stream.listen(
+        (chunk) {
+          if (done.isCompleted) return;
+          bytes += chunk.length;
+          if (bytes >= akamaiRequestSize) {
+            bytes = akamaiRequestSize;
+            finish();
+          }
+        },
+        onDone: finish,
+        onError: fail,
+      );
+      // An adapter can return headers after timeout or dialog disposal.
+      if (done.isCompleted) await subscription!.cancel();
     }
 
+    // One deadline covers connection setup and stalls. Keep partial samples.
+    final deadline = Timer(timeout, () {
+      if (bytes == 0) {
+        fail(TimeoutException('测速超时'));
+      } else {
+        finish();
+      }
+    });
     try {
-      // Include connection setup and stalls, not just progress callbacks.
-      await read().timeout(
-        timeout,
-        onTimeout: () {
-          if (bytes == 0) throw TimeoutException('测速超时');
-        },
-      );
+      unawaited(token.whenCancel.then(fail));
+      unawaited(read().catchError(fail));
+      await done.future;
       if (bytes == 0) throw const FormatException('Empty CDN sample');
       final elapsed = clock.elapsedMicroseconds;
       return (
@@ -63,8 +84,11 @@ class CdnSpeedTest {
         microseconds: elapsed == 0 ? 1 : elapsed,
       );
     } finally {
-      token.cancel();
+      deadline.cancel();
       _pending.remove(token);
+      final cleanup = subscription?.cancel();
+      token.cancel();
+      await cleanup;
     }
   }
 

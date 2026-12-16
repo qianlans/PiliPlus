@@ -290,13 +290,22 @@ class _Track {
   int? total;
   int? nextOffset;
   Uri? selected;
-  // Even if an upstream response has the expected length, it can contain
-  // different bytes. Without a strong validator stay on the original URL.
-  String? strongTag;
-  bool mayRead(Uri uri) =>
-      selected == null ||
-      uri == selected ||
-      (strongTag != null && selected!.path == uri.path);
+  // Register only one API-provided signed DASH representation per track.
+  // Cloud providers can assign different opaque ETags to the same file.
+  final _strongTagsByOrigin = <(String, String), String>{};
+  bool mayRead(Uri uri) => selected == null || selected!.path == uri.path;
+
+  bool acceptsTag(Uri origin, String? tag) {
+    final known = _strongTagsByOrigin[(origin.host, origin.path)];
+    return known == null || tag == null || known == tag;
+  }
+
+  void recordTag(Uri origin, String? tag) {
+    if (tag != null) {
+      _strongTagsByOrigin.putIfAbsent((origin.host, origin.path), () => tag);
+    }
+  }
+
   int sampleBytes = 0;
   int width = 1;
   int fast = 0;
@@ -337,6 +346,9 @@ class BtrSession {
   /// a metered hotspot looks like any other Wi-Fi.
   final bool dataSaver;
 
+  /// Only adaptive playback should publish the shared selector status.
+  final bool publishSummary;
+
   /// Seconds mpv has buffered ahead of the playback position.
   final double Function()? bufferAheadSeconds;
 
@@ -362,6 +374,7 @@ class BtrSession {
     this.network,
     this.speed,
     this.dataSaver,
+    this.publishSummary,
     this.bufferAheadSeconds,
     this.onTerminalFailure,
     this.log,
@@ -374,6 +387,7 @@ class BtrSession {
     required String userAgent,
     required void Function(String) log,
     bool dataSaver = false,
+    bool publishSummary = true,
     double Function()? bufferAheadSeconds,
     void Function({required bool likelyExpired})? onTerminalFailure,
   }) async {
@@ -394,6 +408,7 @@ class BtrSession {
       network,
       speed,
       dataSaver,
+      publishSummary,
       bufferAheadSeconds,
       onTerminalFailure,
       log,
@@ -637,8 +652,7 @@ class BtrSession {
       if (match == null) throw const FormatException();
       final tag = response.headers.value(HttpHeaders.etagHeader);
       final strongTag = tag != null && _strongETag.hasMatch(tag) ? tag : null;
-      if (!t.mayRead(url) ||
-          (t.strongTag != null && strongTag != t.strongTag)) {
+      if (!t.mayRead(url) || !t.acceptsTag(url, strongTag)) {
         throw const FormatException('incompatible representation');
       }
       final total = int.parse(match[3]!);
@@ -803,7 +817,14 @@ class BtrSession {
         if (!attempt.cancelled) t.retries++;
       }
       running.remove(attempt);
-      if (block != null) {
+      if (!result.isCompleted &&
+          block != null &&
+          t.mayRead(block.origin) &&
+          t.acceptsTag(block.origin, block.strongTag) &&
+          (t.total == null || t.total == block.total)) {
+        // Another lane may have learned this origin's validator meanwhile.
+        // Only a winning response establishes it; a cancelled hedge cannot.
+        t.recordTag(block.origin, block.strongTag);
         finish(block);
       } else if (running.isEmpty) {
         unawaited(next());
@@ -1045,7 +1066,6 @@ class BtrSession {
             ..sampleBytes = 0
             ..fast = 0;
         }
-        if (track.selected == null) track.strongTag = block.strongTag;
         track.selected = block.origin;
         if (block.data.length >= 64 * _kib) track.lastRate = block.rate;
         final previous = track.width;
@@ -1053,7 +1073,7 @@ class BtrSession {
         if (changed || previous != track.width || cursor == start) {
           final label =
               '${block.origin.host} · ${track.width} 路 · ${(block.rate / _mib).toStringAsFixed(1)} MiB/s';
-          if (!track.audio) summary = label;
+          if (!track.audio && publishSummary) summary = label;
           log(
             'BTR ${track.audio ? "audio" : "video"} $network $label offset=$cursor ms=${watch.elapsedMilliseconds} retries=${track.retries}',
           );

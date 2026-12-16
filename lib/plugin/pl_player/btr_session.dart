@@ -1,6 +1,7 @@
 // Independent Dart port of BiliBTR's node race and ordered Range scheduler.
 // See BTR-NOTICE.md. Never take an upstream address from an HTTP request.
 import 'dart:async';
+import 'dart:convert' show latin1;
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -66,6 +67,76 @@ class _FetchFailure implements Exception {
   bool get denied => statusCode == 403 || statusCode == 410;
 }
 
+class _Cancelled implements Exception {
+  const _Cancelled();
+}
+
+/// Stops work at once. Hooks run synchronously and at most once.
+class _CancelToken {
+  final _hooks = <void Function()>{};
+  bool _cancelled = false;
+  bool get cancelled => _cancelled;
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final hooks = _hooks.toList();
+    _hooks.clear();
+    for (final hook in hooks) {
+      hook();
+    }
+  }
+
+  /// Returns a function which removes [hook] again.
+  void Function() onCancel(void Function() hook) {
+    if (_cancelled) {
+      hook();
+    } else {
+      _hooks.add(hook);
+    }
+    return () => _hooks.remove(hook);
+  }
+
+  /// The result of [work], or [_Cancelled] without waiting for it.
+  Future<T> race<T>(Future<T> work) {
+    final result = Completer<T>();
+    final remove = onCancel(() {
+      if (!result.isCompleted) result.completeError(const _Cancelled());
+    });
+    work.then<void>(
+      (value) {
+        remove();
+        if (!result.isCompleted) result.complete(value);
+      },
+      onError: (Object error, StackTrace stack) {
+        remove();
+        if (!result.isCompleted) result.completeError(error, stack);
+      },
+    );
+    return result.future;
+  }
+}
+
+/// One upstream request for one piece.
+class _Attempt extends _CancelToken {
+  final int size;
+  final _watch = Stopwatch()..start();
+  int received = 0;
+  _Attempt(this.size);
+
+  /// Time spent waiting for a free slot does not count.
+  void begin() => _watch.reset();
+  Duration get elapsed => _watch.elapsed;
+  double get rate => received * 1000000 / max(_watch.elapsedMicroseconds, 1);
+
+  /// Late, and not about to finish at its present rate either. A timer may
+  /// fire marginally early, hence the tolerance.
+  bool isLate(Duration delay) =>
+      elapsed >= delay * 0.95 &&
+      (received == 0 ||
+          (size - received) * 2000000 / rate > delay.inMicroseconds);
+}
+
 class _Block {
   final Uint8List data;
   final int total;
@@ -84,7 +155,10 @@ class _Track {
   int width = 1;
   int fast = 0;
   int retries = 0;
-  int generation = 0;
+
+  /// The only GET being served. A newer one, i.e. a seek, cancels it.
+  _CancelToken? activeCancel;
+  double? lastBufferAhead;
 
   /// Bytes per second of one lane, from the last delivered block.
   double? lastRate;
@@ -96,17 +170,29 @@ class _Track {
 
 /// One server per media, shared by its two tracks. mpv owns the playback cache.
 class BtrSession {
+  /// Upstream requests of both tracks together.
+  static const maxUpstreamInFlight = 6;
   static final _history = <String, _Score>{};
   static void resetHistoryForTest() => _history.clear();
   static String summary = '播放时自动选优';
   final String network;
   final double Function() speed;
+
+  /// One connection and no rescue requests, whatever the network claims to be:
+  /// a metered hotspot looks like any other Wi-Fi.
+  final bool dataSaver;
+
+  /// Seconds mpv has buffered ahead of the playback position.
+  final double Function()? bufferAheadSeconds;
   final HttpClient _client;
   final HttpServer _server;
   final _tracks = <String, _Track>{};
+  final _requests = <_CancelToken>{};
   final String _secret;
   bool _closed = false;
   int _active = 0;
+  int _upstreamInFlight = 0;
+  Completer<void>? _slotFreed;
   DateTime? _throttledUntil;
   final void Function(String) log;
   BtrSession._(
@@ -114,6 +200,8 @@ class BtrSession {
     this._client,
     this.network,
     this.speed,
+    this.dataSaver,
+    this.bufferAheadSeconds,
     this.log,
     this._secret,
   );
@@ -123,6 +211,8 @@ class BtrSession {
     required double Function() speed,
     required String userAgent,
     required void Function(String) log,
+    bool dataSaver = false,
+    double Function()? bufferAheadSeconds,
   }) async {
     final random = Random.secure();
     final token = List.generate(
@@ -137,7 +227,16 @@ class BtrSession {
       ..idleTimeout = const Duration(seconds: 15);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.idleTimeout = const Duration(seconds: 20);
-    final session = BtrSession._(server, client, network, speed, log, token);
+    final session = BtrSession._(
+      server,
+      client,
+      network,
+      speed,
+      dataSaver,
+      bufferAheadSeconds,
+      log,
+      token,
+    );
     server.listen(session._serve, onError: (Object _) {});
     return session;
   }
@@ -155,6 +254,9 @@ class BtrSession {
   void close() {
     if (_closed) return;
     _closed = true;
+    for (final request in _requests.toList()) {
+      request.cancel();
+    }
     _client.close(force: true);
     unawaited(_server.close(force: true));
     _tracks.clear();
@@ -164,6 +266,9 @@ class BtrSession {
       _history.putIfAbsent('$network:${url.host}', _Score.new);
 
   bool get isRateLimited => _isFuture(_throttledUntil);
+  int get upstreamInFlight => _upstreamInFlight;
+  bool get _mayUseExtraRequests =>
+      network == 'wifi' && !dataSaver && !isRateLimited;
 
   void _throttle(Uri url, String? retryAfter) {
     final until = DateTime.now().add(throttleWindow(retryAfter));
@@ -194,21 +299,56 @@ class BtrSession {
 
   // Bound the read even if the origin ignores Range. Only complete, correctly
   // positioned blocks may enter the response, including the short last block.
-  Future<_Block> _fetch(_Track t, Uri url, int start, int end) async {
-    final watch = Stopwatch()..start();
+  Future<_Block> _fetch(
+    _Track t,
+    Uri url,
+    int start,
+    int end,
+    _Attempt attempt,
+  ) async {
+    // Prefetches and rescues check the budget first. Only the piece mpv is
+    // waiting for may have to queue here.
+    while (_upstreamInFlight >= maxUpstreamInFlight) {
+      await attempt.race((_slotFreed ??= Completer<void>()).future);
+    }
+    _upstreamInFlight++;
+    attempt.begin();
+    bool holdsSlot = true;
+    void release() {
+      if (!holdsSlot) return;
+      holdsSlot = false;
+      _upstreamInFlight--;
+      _slotFreed?.complete();
+      _slotFreed = null;
+    }
+
+    attempt.onCancel(release);
     HttpClientRequest? request;
     HttpClientResponse? unread;
+    bool abandoned = false;
     try {
-      final req = request = await _client
-          .getUrl(url)
-          .timeout(const Duration(seconds: 5));
-      req.followRedirects = false;
-      req.headers
-        ..set('Range', 'bytes=$start-$end')
-        ..set('Accept-Encoding', 'identity')
-        ..set('Referer', 'https://www.bilibili.com/');
-      final response = unread = await req.close().timeout(
-        const Duration(seconds: 5),
+      // Either future may complete after a timeout or cancellation. Whatever
+      // it yields then still has to be closed.
+      final opening = _client.getUrl(url);
+      opening.then<void>((value) {
+        request = value;
+        if (abandoned) value.abort();
+      }, onError: (Object _) {}).ignore();
+      final req = await attempt.race(
+        opening.timeout(const Duration(seconds: 5)),
+      );
+      req
+        ..followRedirects = false
+        ..headers.set('Range', 'bytes=$start-$end')
+        ..headers.set('Accept-Encoding', 'identity')
+        ..headers.set('Referer', 'https://www.bilibili.com/');
+      final reply = req.close();
+      reply.then<void>((value) {
+        unread = value;
+        if (abandoned) _discard(value);
+      }, onError: (Object _) {}).ignore();
+      final response = await attempt.race(
+        reply.timeout(const Duration(seconds: 5)),
       );
       final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$')
           .firstMatch(response.headers.value('content-range') ?? '');
@@ -231,27 +371,24 @@ class BtrSession {
       }
       unread = null;
       final bytes = Uint8List(n);
-      int pos = 0;
-      // Slow but steady is fine; only silence, or a tarpit, is a failure.
-      await for (final chunk in response.timeout(const Duration(seconds: 4))) {
-        if (pos + chunk.length > n || watch.elapsed.inSeconds > 60) {
-          throw const FormatException();
-        }
-        bytes.setRange(pos, pos + chunk.length, chunk);
-        pos += chunk.length;
-      }
-      if (pos != n || (t.total != null && total != t.total)) {
-        throw const FormatException();
-      }
-      final rate = n * 1000000 / max(watch.elapsedMicroseconds, 1);
+      await _readBody(response, bytes, attempt);
+      if (t.total != null && total != t.total) throw const FormatException();
+      final rate = attempt.rate;
       if (n >= 64 * _kib) _score(url).sample(rate);
       t.denied.remove(url);
       return _Block(bytes, total, url, rate);
     } catch (error) {
-      if (unread != null) {
-        await unread.listen(null, onError: (Object _) {}).cancel();
-      }
+      abandoned = true;
+      if (unread case final response?) _discard(response);
       request?.abort();
+      // An unfinished piece tells the rate, too. Without this a client which
+      // timed out would ask for the same oversized piece over and over.
+      if (attempt.elapsed >= const Duration(seconds: 1) &&
+          attempt.rate < (t.lastRate ?? double.infinity)) {
+        t.lastRate = attempt.rate;
+      }
+      // Being cancelled says nothing about the origin.
+      if (attempt.cancelled) throw const _Cancelled();
       if (!_closed) {
         if (error is _FetchFailure && error.rateLimited) {
           _throttle(url, error.retryAfter);
@@ -267,80 +404,162 @@ class BtrSession {
         }
       }
       rethrow;
+    } finally {
+      release();
     }
   }
 
-  // The winning probe IS the first piece. On Wi-Fi, race at most two
-  // uncached candidates. For a slow piece start just one delayed duplicate.
-  // A rate limited session never duplicates; it only falls back on failure.
+  static void _discard(HttpClientResponse response) =>
+      response.listen(null, onError: (Object _) {}).cancel().ignore();
+
+  // dart:io ignores HttpClientRequest.abort() once the response has arrived.
+  // Only cancelling the subscription closes the connection.
+  static Future<void> _readBody(
+    HttpClientResponse response,
+    Uint8List bytes,
+    _Attempt attempt,
+  ) {
+    final done = Completer<void>();
+    late final StreamSubscription<List<int>> body;
+    Timer? idle;
+    void finish([Object? error]) {
+      if (done.isCompleted) return;
+      idle?.cancel();
+      if (error == null) {
+        done.complete();
+      } else {
+        body.cancel().ignore();
+        done.completeError(error);
+      }
+    }
+
+    // Slow but steady is fine; only silence, or a tarpit, is a failure.
+    void expectData() {
+      idle?.cancel();
+      idle = Timer(
+        const Duration(seconds: 4),
+        () => finish(TimeoutException('no data')),
+      );
+    }
+
+    body = response.listen(
+      (chunk) {
+        final next = attempt.received + chunk.length;
+        if (next > bytes.length || attempt.elapsed.inSeconds > 60) {
+          return finish(const FormatException());
+        }
+        bytes.setRange(attempt.received, next, chunk);
+        attempt.received = next;
+        expectData();
+      },
+      onError: finish,
+      onDone: () => finish(
+        attempt.received == bytes.length ? null : const FormatException(),
+      ),
+    );
+    expectData();
+    attempt.onCancel(() => finish(const _Cancelled()));
+    return done.future;
+  }
+
+  // Ask one origin at a time, the best one first. If the piece mpv is waiting
+  // for is late, a single rescue may ask another one. The first verified
+  // answer wins and cancels the other request.
   Future<_Block?> _read(
     _Track t,
     int start,
     int end,
-    int generation,
-    bool probe,
-  ) async {
+    _CancelToken cancel, {
+    required bool probe,
+    required bool Function() isHead,
+  }) async {
     final choices = [...t.urls]
       ..sort((a, b) => _score(b).weight.compareTo(_score(a).weight));
     final preferred = t.selected;
     if (preferred != null && !_score(preferred).cooling) {
-      choices.remove(preferred);
-      choices.insert(0, preferred);
+      choices
+        ..remove(preferred)
+        ..insert(0, preferred);
     }
     final result = Completer<_Block?>();
-    int inFlight = 0;
-    Timer? timer;
-    bool stale() => _closed || generation != t.generation;
-    Future<void> next() async {
+    final running = <_Attempt>{};
+    Timer? rescue;
+    void finish(_Block? block) {
       if (result.isCompleted) return;
-      if (choices.isEmpty || stale()) {
-        if (inFlight == 0) result.complete(null);
-        return;
-      }
-      final uri = choices.removeAt(0);
-      inFlight++;
-      try {
-        final block = await _fetch(t, uri, start, end);
-        if (!result.isCompleted) result.complete(stale() ? null : block);
-      } catch (_) {
-        if (!result.isCompleted && !stale()) t.retries++;
-      } finally {
-        inFlight--;
-        if (inFlight == 0 && !result.isCompleted) unawaited(next());
+      result.complete(block);
+      rescue?.cancel();
+      for (final attempt in running.toList()) {
+        attempt.cancel();
       }
     }
 
-    unawaited(next());
-    if (choices.isNotEmpty &&
-        network == 'wifi' &&
-        !isRateLimited &&
-        !_score(choices.first).cooling) {
-      if (probe &&
-          t.selected == null &&
-          _score(t.urls.first).weight == 0 &&
-          !t.audio) {
+    Future<void> next() async {
+      if (result.isCompleted) return;
+      if (choices.isEmpty) {
+        if (running.isEmpty) finish(null);
+        return;
+      }
+      final attempt = _Attempt(end - start + 1);
+      running.add(attempt);
+      _Block? block;
+      try {
+        block = await _fetch(t, choices.removeAt(0), start, end, attempt);
+      } catch (_) {
+        if (!attempt.cancelled) t.retries++;
+      }
+      running.remove(attempt);
+      if (block != null) {
+        finish(block);
+      } else if (running.isEmpty) {
         unawaited(next());
-      } else {
-        timer = Timer(Duration(milliseconds: probe ? 650 : 2500), () {
-          if (!isRateLimited) unawaited(next());
-        });
       }
     }
+
+    final delay = Duration(milliseconds: probe ? 650 : 2500);
+    void watch(Duration wait) {
+      rescue = Timer(wait, () {
+        if (choices.isEmpty) return;
+        if (_mayUseExtraRequests &&
+            isHead() &&
+            _upstreamInFlight < maxUpstreamInFlight &&
+            !_score(choices.first).cooling &&
+            running.length == 1 &&
+            running.single.isLate(delay)) {
+          unawaited(next());
+        } else {
+          watch(const Duration(milliseconds: 250));
+        }
+      });
+    }
+
+    final remove = cancel.onCancel(() => finish(null));
+    unawaited(next());
+    if (!result.isCompleted && _mayUseExtraRequests && choices.isNotEmpty) {
+      watch(delay);
+    }
     final answer = await result.future;
-    timer?.cancel();
+    remove();
     return answer;
   }
 
+  // More lanes only help while mpv's own buffer is short or shrinking.
+  bool _bufferIsShort(_Track t) {
+    final read = bufferAheadSeconds;
+    if (read == null) return true;
+    final ahead = read();
+    final last = t.lastBufferAhead;
+    t.lastBufferAhead = ahead;
+    return ahead < 15 || (last != null && ahead < last - 0.5);
+  }
+
   void _adapt(_Track t, _Block block) {
-    if (t.audio ||
-        network != 'wifi' ||
-        isRateLimited ||
-        block.data.length < 256 * _kib) {
+    if (t.audio || !_mayUseExtraRequests || block.data.length < 256 * _kib) {
       return;
     }
+    final short = _bufferIsShort(t);
     final target = max(t.bitrate, 1000000) * speed() / 8;
     if (block.rate * t.width < target * 1.5) {
-      t.width = min(4, t.width * 2);
+      if (short) t.width = min(4, t.width * 2);
       t.fast = 0;
     } else if (block.rate > target * 2 && ++t.fast >= 2) {
       t.width = max(1, t.width ~/ 2);
@@ -351,95 +570,168 @@ class BtrSession {
   Future<void> _serve(HttpRequest req) async {
     final out = req.response;
     final track = _tracks[req.uri.path];
-    bool started = false;
-    bool done = false;
-    bool admitted = false;
-    try {
-      if (track == null ||
-          req.uri.hasQuery ||
-          !['GET', 'HEAD'].contains(req.method)) {
-        out.statusCode = 404;
-        return;
+    final range = req.headers.value('range');
+    final match = RegExp(r'^bytes=(\d+)-(\d*)$')
+        .firstMatch(range ?? 'bytes=0-');
+    final start = int.tryParse(match?[1] ?? '');
+    final requested = int.tryParse(match?[2] ?? '');
+    if (track == null ||
+        req.uri.hasQuery ||
+        !['GET', 'HEAD'].contains(req.method)) {
+      out.statusCode = 404;
+    } else if (_active >= 6) {
+      out.statusCode = 503;
+    } else if (start == null ||
+        (requested != null && requested < start) ||
+        (track.total != null && start >= track.total!)) {
+      out.statusCode = 416;
+      if (track.total != null) {
+        out.headers.set('Content-Range', 'bytes */${track.total}');
       }
-      if (_active >= 6) {
-        out.statusCode = 503;
-        return;
-      }
+    } else {
       _active++;
-      admitted = true;
-      unawaited(
-        out.done.then<void>(
-          (_) {
-            done = true;
-          },
-          onError: (Object _) {
-            done = true;
-          },
+      final cancel = _CancelToken();
+      _requests.add(cancel);
+      final stop = requested ?? (1 << 60);
+      try {
+        if (req.method == 'GET') {
+          await _stream(out, track, start, stop, range != null, cancel);
+          return;
+        }
+        await _describe(out, track, start, stop, range != null, cancel);
+      } catch (_) {
+        // The client is gone.
+      } finally {
+        cancel.cancel();
+        _requests.remove(cancel);
+        _active--;
+      }
+    }
+    try {
+      await out.close();
+    } catch (_) {}
+  }
+
+  static Map<String, String> _headers(
+    _Track track,
+    int start,
+    int last, {
+    required bool partial,
+  }) => {
+    'Accept-Ranges': 'bytes',
+    'Content-Type': track.audio ? 'audio/mp4' : 'video/mp4',
+    if (partial) 'Content-Range': 'bytes $start-$last/${track.total}',
+    'Content-Length': '${last - start + 1}',
+  };
+
+  /// Answers HEAD.
+  Future<void> _describe(
+    HttpResponse out,
+    _Track track,
+    int start,
+    int stop,
+    bool partial,
+    _CancelToken cancel,
+  ) async {
+    final block = await _read(
+      track,
+      start,
+      min(stop, start + _pieceSize(track, initial: true) - 1),
+      cancel,
+      probe: true,
+      isHead: () => true,
+    );
+    if (block == null) {
+      out.statusCode = 502;
+      return;
+    }
+    track.total = block.total;
+    out.statusCode = partial ? 206 : 200;
+    _headers(
+      track,
+      start,
+      min(stop, block.total - 1),
+      partial: partial,
+    ).forEach(out.headers.set);
+  }
+
+  /// Answers GET on the bare socket. [HttpResponse] does not notice a client
+  /// which hangs up while nothing is being written, so a seek would leave the
+  /// old downloads running.
+  Future<void> _stream(
+    HttpResponse out,
+    _Track track,
+    int start,
+    int stop,
+    bool partial,
+    _CancelToken cancel,
+  ) async {
+    track.activeCancel?.cancel();
+    track.activeCancel = cancel;
+    final socket = await out.detachSocket(writeHeaders: false);
+    socket.done.then<void>((_) {}, onError: (Object _) => cancel.cancel());
+    socket.listen(
+      (_) {},
+      onDone: cancel.cancel,
+      onError: (Object _) => cancel.cancel(),
+    );
+    void sendHead(String status, Map<String, String> headers) {
+      final lines = headers.entries.map((e) => '${e.key}: ${e.value}\r\n');
+      socket.add(
+        latin1.encode(
+          'HTTP/1.1 $status\r\n${lines.join()}Connection: close\r\n\r\n',
         ),
       );
-      final range = req.headers.value('range');
-      final match = RegExp(r'^bytes=(\d+)-(\d*)$')
-          .firstMatch(range ?? 'bytes=0-');
-      final start = int.tryParse(match?[1] ?? '');
-      final requested = int.tryParse(match?[2] ?? '');
-      if (start == null ||
-          (requested != null && requested < start) ||
-          (track.total != null && start >= track.total!)) {
-        out.statusCode = 416;
-        if (track.total != null) {
-          out.headers.set('Content-Range', 'bytes */${track.total}');
-        }
-        return;
-      }
-      final generation = req.method == 'HEAD'
-          ? track.generation
-          : ++track.generation;
-      bool stale() => done || _closed || track.generation != generation;
+    }
+
+    bool started = false;
+    try {
       final watch = Stopwatch()..start();
-      // A seek must not wait for a whole 4 MiB block. Only race a cold
-      // track, but use the short first piece on every discontinuity.
+      // A seek must not wait for a large piece, so every discontinuity begins
+      // with a short one.
       final quickStart = track.nextOffset != start || track.total == null;
-      final stop = requested ?? (1 << 60);
       int cursor = start;
       int limit = stop;
       final pending = <Future<_Block?>>[];
       int next = start;
-      while (cursor <= limit && !stale()) {
+      while (cursor <= limit && !cancel.cancelled) {
         final initial = quickStart && cursor == start;
         final width = initial ? 1 : track.width;
         final size = _pieceSize(track, initial: initial);
-        while (pending.length < width && next <= limit) {
-          final last = min(limit, next + size - 1);
-          pending.add(_read(track, next, last, generation, initial));
-          next = last + 1;
+        while (pending.length < width &&
+            next <= limit &&
+            (pending.isEmpty || _upstreamInFlight < maxUpstreamInFlight)) {
+          final first = next;
+          next = min(limit, first + size - 1) + 1;
+          pending.add(
+            _read(
+              track,
+              first,
+              next - 1,
+              cancel,
+              probe: initial,
+              isHead: () => cursor == first,
+            ),
+          );
         }
         final block = await pending.removeAt(0);
-        if (block == null || stale()) {
+        if (block == null || cancel.cancelled) {
           throw const HttpException('range unavailable');
         }
         track.total = block.total;
         limit = min(stop, block.total - 1);
         if (!started) {
-          out.statusCode = range == null ? 200 : 206;
-          out.headers.set('Accept-Ranges', 'bytes');
-          out.headers.set(
-            'Content-Type',
-            track.audio ? 'audio/mp4' : 'video/mp4',
-          );
-          if (range != null) {
-            out.headers.set(
-              'Content-Range',
-              'bytes $cursor-$limit/${block.total}',
-            );
-          }
-          out.contentLength = limit - cursor + 1;
-          if (req.method == 'HEAD') return;
           started = true;
+          sendHead(
+            partial ? '206 Partial Content' : '200 OK',
+            _headers(track, cursor, limit, partial: partial),
+          );
         }
         final changed = track.selected != block.origin;
         if (changed && track.selected != null) {
-          track.width = 1;
-          track.fast = 0;
+          track
+            ..width = 1
+            ..fast = 0;
         }
         track.selected = block.origin;
         if (block.data.length >= 64 * _kib) track.lastRate = block.rate;
@@ -453,19 +745,24 @@ class BtrSession {
             'BTR ${track.audio ? "audio" : "video"} $network $label offset=$cursor ms=${watch.elapsedMilliseconds} retries=${track.retries}',
           );
         }
-        out.add(block.data);
-        await out.flush();
+        socket.add(block.data);
+        await cancel.race(socket.flush());
 
         cursor += block.data.length;
-        if (!stale()) track.nextOffset = cursor;
+        track.nextOffset = cursor;
       }
     } catch (_) {
-      if (!started && !done) out.statusCode = 502;
+      if (!started && !cancel.cancelled) {
+        sendHead('502 Bad Gateway', const {'Content-Length': '0'});
+      }
     } finally {
-      if (admitted) _active--;
       try {
-        await out.close();
+        // Everything is handed to the kernel before the socket goes away.
+        await cancel.race(socket.close());
       } catch (_) {}
+      cancel.cancel();
+      if (identical(track.activeCancel, cancel)) track.activeCancel = null;
+      socket.destroy();
     }
   }
 }

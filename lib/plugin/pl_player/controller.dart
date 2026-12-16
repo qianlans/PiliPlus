@@ -894,6 +894,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
   late final liveBuffer = Pref.initLiveBuffer();
 
+  double _bufferAheadSeconds() {
+    if (_videoPlayerController?.state case final state?) {
+      return (state.buffer - state.position).inMilliseconds / 1000;
+    }
+    return (buffered.value - position.value).toDouble();
+  }
+
   // 配置播放器
   Future<void> _createVideoController(
     DataSource dataSource,
@@ -949,6 +956,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                 ? 'wifi'
                 : 'mobile',
             speed: () => playbackSpeed,
+            dataSaver: Pref.btrDataSaver,
+            bufferAheadSeconds: _bufferAheadSeconds,
             userAgent: BrowserUa.pc,
             log: (event) {
               if (const bool.fromEnvironment('BTR_DIAG_LOG')) print(event);

@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -16,7 +15,9 @@ void main() {
   late List<String> paths, logs;
   final sizes = <int>[];
   final rateLimit = <String, String>{};
-  int active = 0, peak = 0;
+  // Per path: body bytes written, and connections the client gave up on.
+  final sent = <String, int>{}, aborted = <String, int>{};
+  int active = 0, peak = 0, upstreamPeak = 0;
   // Scores are kept per host. "@path" is the same server under another host.
   Uri origin(String path) => path.startsWith('@')
       ? Uri.parse('http://localhost:${server.port}/${path.substring(1)}')
@@ -32,8 +33,8 @@ void main() {
   );
 
   Future<HttpClientResponse> get(String url, String range) async {
-    final req = await client.getUrl(Uri.parse(url));
-    req.headers.set('range', range);
+    final req = await client.getUrl(Uri.parse(url))
+      ..headers.set('range', range);
     return req.close().timeout(const Duration(seconds: 8));
   }
 
@@ -52,27 +53,52 @@ void main() {
     expect(pos, last + 1);
   }
 
-  Future<BtrSession> open({String network = 'wifi'}) => BtrSession.start(
+  Future<BtrSession> open({
+    String network = 'wifi',
+    double Function()? speed,
+    bool dataSaver = false,
+    double Function()? bufferAheadSeconds,
+  }) => BtrSession.start(
     network: network,
-    speed: () => 1,
+    speed: speed ?? () => 1,
+    dataSaver: dataSaver,
+    bufferAheadSeconds: bufferAheadSeconds,
     userAgent: 'test',
     log: logs.add,
   );
 
+  Future<void> until(bool Function() done) async {
+    final watch = Stopwatch()..start();
+    while (!done()) {
+      if (watch.elapsed.inSeconds > 5) fail('condition not met');
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  }
+
+  // Opens [url] and hangs up when the returned function is called.
+  Future<Future<void> Function()> listen(String url, int from) async {
+    final reply = await get(url, 'bytes=$from-${from + 4 * mib - 1}');
+    final body = reply.listen(null, onError: (Object _) {});
+    return body.cancel;
+  }
+
   setUp(() async {
     BtrSession.resetHistoryForTest();
     rateLimit.clear();
+    sent.clear();
+    aborted.clear();
     client = HttpClient();
     paths = [];
     sizes.clear();
     logs = [];
-    active = peak = 0;
+    active = peak = upstreamPeak = 0;
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((req) async {
       final path = req.uri.path.substring(1);
       paths.add(path);
       active++;
       peak = max(active, peak);
+      upstreamPeak = max(upstreamPeak, session.upstreamInFlight);
       final out = req.response;
       try {
         final match = RegExp(r'^bytes=(\d+)-(\d+)$')
@@ -115,19 +141,38 @@ void main() {
           bytes[i] = (start + i) % 251;
         }
         out.contentLength = bytes.length;
-        if (path.startsWith('rate')) {
-          final rate = int.parse(path.substring(4)) * kib;
+        // "rate192" sends 192 KiB/s. "sag" is fast at first, then 100 KiB/s.
+        final rate = path == 'sag'
+            ? (start > 0 ? 100 : null)
+            : int.tryParse(path.replaceFirst('rate', ''));
+        if (rate != null) {
+          out.persistentConnection = false;
+          final socket = await out.detachSocket();
+          bool gone = false;
+          socket.listen(
+            (_) {},
+            onDone: () => gone = true,
+            onError: (Object _) => gone = true,
+          );
           final watch = Stopwatch()..start();
-          for (int sent = 0; sent < bytes.length;) {
-            await Future<void>.delayed(const Duration(milliseconds: 50));
+          int pos = 0;
+          while (pos < bytes.length && !gone) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
             final due = min(
               bytes.length,
-              watch.elapsedMicroseconds * rate ~/ 1000000,
+              watch.elapsedMicroseconds * rate * kib ~/ 1000000,
             );
-            out.add(Uint8List.sublistView(bytes, sent, due));
-            await out.flush();
-            sent = due;
+            if (gone) break;
+            socket.add(Uint8List.sublistView(bytes, pos, due));
+            await socket.flush();
+            sent[path] = (sent[path] ?? 0) + due - pos;
+            pos = due;
           }
+          if (pos < bytes.length) aborted[path] = (aborted[path] ?? 0) + 1;
+          try {
+            await socket.close();
+          } catch (_) {}
+          socket.destroy();
           return;
         }
         out.add(bytes);
@@ -143,17 +188,123 @@ void main() {
   tearDown(() async {
     session.close();
     client.close(force: true);
+    // A sleeping handler must not count against the next test.
+    await until(() => active == 0);
     await server.close(force: true);
   });
-  test(
-    'race delivers first valid data without waiting for slower node',
-    () async {
-      await verify(register(['slow', 'fast']), 0, 120000);
-      expect(paths, containsAll(['slow', 'fast']));
-      expect(active, 1);
-      await Future<void>.delayed(const Duration(milliseconds: 400));
-    },
-  );
+  test('cold start asks one origin and waits for a slow answer', () async {
+    await verify(register(['slow', '@unused']), 0, 120000);
+    expect(paths, ['slow', 'slow']);
+    expect(peak, 1);
+  });
+  test('a late first piece gets one rescue, the loser is cancelled', () async {
+    final url = register(['rate20', '@stall']);
+    final watch = Stopwatch()..start();
+    await verify(url, 0, 64 * kib - 1);
+    expect(watch.elapsedMilliseconds, inInclusiveRange(600, 1500));
+    expect(paths, ['rate20', 'stall']);
+    expect(session.upstreamInFlight, 0);
+    await until(() => active == 0);
+    expect(aborted['rate20'], 1);
+    expect(sent['rate20'], lessThan(40 * kib));
+
+    // A cooling origin would not be asked to rescue. The loser still is.
+    await verify(url, 64 * kib, 128 * kib - 1);
+    expect(paths, ['rate20', 'stall', 'stall', 'rate20']);
+    expect(logs.every((s) => s.endsWith('retries=0')), isTrue);
+  });
+  test('a piece about to complete is not rescued', () async {
+    await verify(register(['rate192', '@unused']), 0, mib - 1);
+    expect(paths.toSet(), {'rate192'});
+    expect(peak, 1);
+  });
+  test('a client hanging up stops the download at once', () async {
+    final hangUp = await listen(register(['rate256']), 0);
+    await until(() => (sent['rate256'] ?? 0) > 200 * kib);
+    final before = sent['rate256']!;
+    await hangUp();
+    await until(() => session.upstreamInFlight == 0);
+    await until(() => active == 0);
+    expect(aborted['rate256'], 1);
+    expect(sent['rate256']! - before, lessThan(64 * kib));
+  });
+  test('a seek cancels the previous range immediately', () async {
+    final url = register(['rate256']);
+    await listen(url, 0);
+    await until(() => (sent['rate256'] ?? 0) > 200 * kib);
+    final before = sent['rate256']!;
+    await verify(url, 10 * mib, 10 * mib + 64 * kib - 1);
+    expect(aborted['rate256'], 1);
+    expect(sent['rate256']! - before, lessThan(128 * kib));
+    expect(session.upstreamInFlight, 0);
+    expect(logs.every((s) => s.endsWith('retries=0')), isTrue);
+  });
+  test('closing the session stops running downloads', () async {
+    await listen(register(['rate256']), 0);
+    await until(() => (sent['rate256'] ?? 0) > 200 * kib);
+    session.close();
+    expect(session.upstreamInFlight, 0);
+    await until(() => active == 0);
+    expect(aborted['rate256'], 1);
+  });
+  test('an oversized piece is not repeated after the client gave up', () async {
+    final url = register(['sag']);
+    final hangUp = await listen(url, 0);
+    await until(() => sizes.length == 2);
+    expect(sizes.last, greaterThanOrEqualTo(512 * kib));
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    await hangUp();
+    await until(() => active == 0);
+    await verify(url, 64 * kib, 64 * kib + 200 * kib);
+    expect(sizes[2], lessThanOrEqualTo(256 * kib));
+  });
+  test('data saver keeps one connection on Wi-Fi', () async {
+    session.close();
+    session = await open(dataSaver: true);
+    final url = register(['stall', '@unused'], bitrate: 1000000000000);
+    await verify(url, 0, 600 * kib);
+    expect(paths.toSet(), {'stall'});
+    expect(peak, 1);
+  });
+  test('lanes open only while the player buffer is short or falling', () async {
+    for (final (name, ahead, lanes) in [
+      ('comfortable', (int _) => 60.0, 1),
+      ('growing', (int i) => 20.0 + i, 1),
+      ('short', (int _) => 14.0, 4),
+      ('falling', (int i) => 60.0 - i, 4),
+    ]) {
+      session.close();
+      int reads = 0;
+      session = await open(bufferAheadSeconds: () => ahead(reads++));
+      peak = 0;
+      await verify(
+        register(['parallel'], bitrate: 1000000000000),
+        0,
+        16 * mib,
+      );
+      expect(peak, lanes, reason: name);
+    }
+  });
+  test('both tracks and probes share six upstream requests', () async {
+    final video = register(['parallel'], bitrate: 1000000000000);
+    final audio = register(['@parallel'], bitrate: 0, audio: true);
+    Future<void> probe() async {
+      final reply = await (await client.headUrl(Uri.parse(video))).close();
+      expect(reply.statusCode, 200);
+      expect(reply.contentLength, length);
+      await reply.drain<void>();
+    }
+
+    await verify(video, 0, 4 * mib - 1);
+    await Future.wait([
+      verify(video, 4 * mib, null),
+      verify(audio, 0, null),
+      for (int i = 0; i < 4; i++) probe(),
+    ]);
+    expect(upstreamPeak, BtrSession.maxUpstreamInFlight);
+    expect(peak, lessThanOrEqualTo(BtrSession.maxUpstreamInFlight));
+    expect(session.upstreamInFlight, 0);
+  });
   test('bounded upstream even for open end, seek back and EOF', () async {
     final url = register(['ok']);
     await verify(url, length - 200000, null);
@@ -166,8 +317,7 @@ void main() {
     expect(paths, containsAll(['wrong', '403', 'drop', 'ok']));
   });
   test('switch after initial probe without corrupting payload', () async {
-    // Audio never races, so the first piece always comes from "late".
-    await verify(register(['late', 'ok'], audio: true), 0, 2 * mib);
+    await verify(register(['late', 'ok']), 0, 2 * mib);
     expect(paths, containsAllInOrder(['late', 'late', 'ok']));
   });
   test('1 to 2 to 4 lanes, out-of-order completion, exact output', () async {
@@ -214,12 +364,7 @@ void main() {
   });
   test('mobile avoids racing and parallel requests', () async {
     session.close();
-    session = await BtrSession.start(
-      network: 'mobile',
-      speed: () => 3,
-      userAgent: 'test',
-      log: logs.add,
-    );
+    session = await open(network: 'mobile', speed: () => 3);
     await verify(
       register(['ok', 'unused'], bitrate: 1000000000000),
       0,
@@ -231,12 +376,7 @@ void main() {
   test('throughput recovery reduces concurrency', () async {
     session.close();
     var boost = 1e9;
-    session = await BtrSession.start(
-      network: 'wifi',
-      speed: () => boost,
-      userAgent: 'test',
-      log: logs.add,
-    );
+    session = await open(speed: () => boost);
     final url = register(['ok']);
     await verify(url, 0, 9 * mib);
     expect(logs.last, contains('4 路'));

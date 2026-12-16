@@ -81,6 +81,13 @@ List<SettingsModel> get videoSettings => [
     defaultVal: false,
     onChanged: (value) => VideoUtils.disableAudioCDN = value,
   ),
+  const SwitchModel(
+    title: 'BTR 省流模式（仅单路）',
+    subtitle: '强制单连接且禁用救援请求，适合 MiFi 热点或计费 Wi-Fi',
+    leading: Icon(Icons.data_saver_on_outlined),
+    setKey: SettingBoxKey.btrDataSaver,
+    defaultVal: false,
+  ),
   NormalModel(
     title: '默认画质',
     leading: const Icon(Icons.video_settings_outlined),
